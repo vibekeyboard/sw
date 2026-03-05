@@ -1,0 +1,13 @@
+dependencies:
+  idf:
+    version: ">=5.4.0"
+  atanisoft/esp_lcd_ili9488:
+    version: "^1.1.0"
+  espressif/esp_lvgl_port:
+    version: "^2.7.0"
+  espressif/esp_tinyusb:
+    version: "^2.1.0"
+  espressif/led_strip:
+    version: "^3.0.0"
+  lvgl/lvgl:
+    version: "^9"
