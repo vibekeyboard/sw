@@ -14,9 +14,14 @@ static const char *TAG = "ui";
 LV_FONT_DECLARE(font_extra_12);
 LV_FONT_DECLARE(font_extra_14);
 
+/* Chinese font (3000 common chars, 12px 2bpp) */
+LV_FONT_DECLARE(font_chinese_12);
+
 /* Runtime-writable copies with fallback chain */
 static lv_font_t s_font_12;
 static lv_font_t s_font_14;
+static lv_font_t s_font_extra_12;
+static lv_font_t s_font_extra_14;
 
 #define MAX_MESSAGES 30
 
@@ -215,12 +220,18 @@ static void ui_switch_session(int direction)
 
 esp_err_t ui_init(void)
 {
-    /* Copy built-in font descriptors and attach fallback for extended glyphs */
+    /* Build fallback chain: Montserrat → extra (em-dash etc.) → Chinese */
+    s_font_extra_12 = font_extra_12;
+    s_font_extra_12.fallback = &font_chinese_12;
+
+    s_font_extra_14 = font_extra_14;
+    s_font_extra_14.fallback = &font_chinese_12;
+
     s_font_12 = lv_font_montserrat_12;
-    s_font_12.fallback = &font_extra_12;
+    s_font_12.fallback = &s_font_extra_12;
 
     s_font_14 = lv_font_montserrat_14;
-    s_font_14.fallback = &font_extra_14;
+    s_font_14.fallback = &s_font_extra_14;
 
     lv_obj_t *scr = lv_screen_active();
     lv_obj_set_style_bg_color(scr, hex_to_color(COLOR_BG), 0);
