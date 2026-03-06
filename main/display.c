@@ -1,4 +1,5 @@
 #include "display.h"
+#include "ui.h"
 
 #include "esp_check.h"
 #include "esp_log.h"
@@ -130,17 +131,9 @@ esp_err_t display_init(void)
         return ESP_FAIL;
     }
 
-    /* Diagnostic test screen: red background + white text */
+    /* Initialize terminal UI */
     if (lvgl_port_lock(0)) {
-        lv_obj_t *scr = lv_screen_active();
-        lv_obj_set_style_bg_color(scr, lv_color_make(255, 0, 0), 0);
-        lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
-
-        lv_obj_t *label = lv_label_create(scr);
-        lv_label_set_text(label, "VibeKeyboard");
-        lv_obj_set_style_text_color(label, lv_color_white(), 0);
-        lv_obj_set_style_text_font(label, &lv_font_montserrat_14, 0);
-        lv_obj_align(label, LV_ALIGN_CENTER, 0, 0);
+        ui_init();
         lvgl_port_unlock();
     }
 

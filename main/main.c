@@ -1,5 +1,6 @@
 #include "display.h"
 #include "keys.h"
+#include "ui.h"
 #include "leds.h"
 #include "usb_serial.h"
 
@@ -18,6 +19,7 @@ void app_main(void)
 
     /* 2. Keys: GPIO polling + debounce (starts scan task) */
     ESP_ERROR_CHECK(keys_init());
+    keys_register_callback(ui_on_key_event);
 
     /* 3. LEDs: WS2816B via RMT (registers key callback) */
     ESP_ERROR_CHECK(leds_init());
