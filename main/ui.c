@@ -14,8 +14,9 @@ static const char *TAG = "ui";
 LV_FONT_DECLARE(font_extra_12);
 LV_FONT_DECLARE(font_extra_14);
 
-/* Chinese font (3000 common chars, 12px 2bpp) */
+/* Chinese fonts (3000 common chars, 4bpp) */
 LV_FONT_DECLARE(font_chinese_12);
+LV_FONT_DECLARE(font_chinese_14);
 
 /* Runtime-writable copies with fallback chain */
 static lv_font_t s_font_12;
@@ -225,7 +226,7 @@ esp_err_t ui_init(void)
     s_font_extra_12.fallback = &font_chinese_12;
 
     s_font_extra_14 = font_extra_14;
-    s_font_extra_14.fallback = &font_chinese_12;
+    s_font_extra_14.fallback = &font_chinese_14;
 
     s_font_12 = lv_font_montserrat_12;
     s_font_12.fallback = &s_font_extra_12;
