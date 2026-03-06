@@ -5,6 +5,7 @@
 #include "lvgl.h"
 
 #include <stdio.h>
+#include <string.h>
 #include "esp_random.h"
 
 static const char *TAG = "ui";
@@ -392,6 +393,89 @@ void ui_add_message(const char *text, uint32_t color_hex)
 
         lv_obj_scroll_to_y(s_content, LV_COORD_MAX, LV_ANIM_ON);
 
+        lvgl_port_unlock();
+    }
+}
+
+void ui_set_session(const char *name)
+{
+    if (!s_subtitle || !name) return;
+    if (lvgl_port_lock(0)) {
+        lv_label_set_text(s_subtitle, name);
+        lvgl_port_unlock();
+    }
+}
+
+void ui_add_tool_activity(const char *toolname, const char *args,
+                          uint32_t badge_color_hex,
+                          const char **results, int result_count)
+{
+    if (!s_content) return;
+    if (lvgl_port_lock(0)) {
+        /* Remove oldest children if over limit */
+        while (lv_obj_get_child_count(s_content) >= MAX_MESSAGES - 1) {
+            lv_obj_delete(lv_obj_get_child(s_content, 0));
+        }
+
+        /* Row container for bullet + tool text */
+        lv_obj_t *row = lv_obj_create(s_content);
+        lv_obj_set_width(row, LV_PCT(100));
+        lv_obj_set_height(row, LV_SIZE_CONTENT);
+        lv_obj_set_layout(row, LV_LAYOUT_FLEX);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_START);
+        lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(row, 0, 0);
+        lv_obj_set_style_pad_all(row, 0, 0);
+        lv_obj_set_style_pad_gap(row, 2, 0);
+
+        /* Bullet */
+        lv_obj_t *bullet = lv_label_create(row);
+        lv_label_set_text(bullet, "\xe2\x80\xa2");
+        lv_obj_set_style_text_font(bullet, &lv_font_montserrat_22, 0);
+        lv_obj_set_style_text_color(bullet, hex_to_color(badge_color_hex), 0);
+
+        /* Tool text: "Bash(idf.py build)" */
+        char tool_buf[256];
+        snprintf(tool_buf, sizeof(tool_buf), "%s(%s)", toolname, args ? args : "");
+        lv_obj_t *text = lv_label_create(row);
+        lv_label_set_text(text, tool_buf);
+        lv_obj_set_style_text_font(text, &s_font_14, 0);
+        lv_obj_set_style_text_color(text, hex_to_color(COLOR_TEXT), 0);
+
+        /* Result lines */
+        for (int i = 0; i < result_count && results && results[i]; i++) {
+            /* Remove oldest if over limit */
+            while (lv_obj_get_child_count(s_content) >= MAX_MESSAGES - 1) {
+                lv_obj_delete(lv_obj_get_child(s_content, 0));
+            }
+            char result_buf[256];
+            snprintf(result_buf, sizeof(result_buf), "  - %s", results[i]);
+            lv_obj_t *result = lv_label_create(s_content);
+            lv_label_set_text(result, result_buf);
+            lv_obj_set_width(result, LV_PCT(100));
+            lv_obj_set_style_text_font(result, &s_font_14, 0);
+            lv_obj_set_style_text_color(result, hex_to_color(COLOR_DIM), 0);
+        }
+
+        lv_obj_scroll_to_y(s_content, LV_COORD_MAX, LV_ANIM_ON);
+        lvgl_port_unlock();
+    }
+}
+
+void ui_set_mode(const char *mode_name)
+{
+    if (!mode_name) return;
+
+    cc_mode_t mode;
+    if (strcmp(mode_name, "plan") == 0)        mode = MODE_PLAN;
+    else if (strcmp(mode_name, "bypass") == 0)  mode = MODE_BYPASS;
+    else if (strcmp(mode_name, "accept") == 0)  mode = MODE_ACCEPT;
+    else                                        mode = MODE_NONE;
+
+    s_current_mode = mode;
+    if (lvgl_port_lock(0)) {
+        ui_update_mode_display();
         lvgl_port_unlock();
     }
 }
