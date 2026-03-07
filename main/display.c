@@ -57,7 +57,7 @@ esp_err_t display_init(void)
     esp_lcd_panel_io_handle_t io_handle = NULL;
     esp_lcd_panel_io_i80_config_t io_config = {
         .cs_gpio_num = GPIO_NUM_NC, /* /CS tied low on PCB */
-        .pclk_hz = 16 * 1000 * 1000,
+        .pclk_hz = 20 * 1000 * 1000,
         .trans_queue_depth = 10,
         .dc_levels = {
             .dc_idle_level = 0,
