@@ -8,4 +8,6 @@
 
 硬件平台的 IO 连接说明在 `hardware.md` 中。
 
+ESP32-S2 的串口已连接，可以直接下载固件和调试，串口设备 `/dev/cu.usbserial-5B0B0251311`。如果不涉及字库之类的烧写，可每次只写 app 而不是整个 flash.
+
 Claude Code 参考代码: /Users/latyas/workspace/facai-dev/package/cli2.js

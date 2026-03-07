@@ -9,6 +9,7 @@
 #include "tinyusb_cdc_acm.h"
 #include "esp_log.h"
 #include "cJSON.h"
+#include "freertos/stream_buffer.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -16,10 +17,14 @@
 
 static const char *TAG = "usb_serial";
 
-#define RX_BUF_SIZE 1024
+#define RX_BUF_SIZE      256      /* CDC read temp buffer */
+#define LINE_BUF_SIZE    2048     /* JSON line accumulator */
+#define STREAM_BUF_SIZE  4096     /* StreamBuffer capacity */
+#define RX_TASK_STACK    8192     /* rx_process_task stack */
 
 static uint8_t s_rx_buf[RX_BUF_SIZE];
-static bool s_cdc_connected = false;
+static StreamBufferHandle_t s_rx_stream;
+static bool    s_cdc_connected = false;
 
 static const char *rotary_dir_str(uint8_t id)
 {
@@ -122,6 +127,65 @@ static void handle_cmd_tool(cJSON *root)
     ui_add_tool_activity(name, args, color, results, result_count);
 }
 
+static void handle_cmd_msg(cJSON *root)
+{
+    cJSON *j_text  = cJSON_GetObjectItem(root, "text");
+    cJSON *j_color = cJSON_GetObjectItem(root, "color");
+    cJSON *j_bg    = cJSON_GetObjectItem(root, "bg");
+
+    if (!cJSON_IsString(j_text) || !j_text->valuestring[0]) {
+        ESP_LOGW(TAG, "msg cmd missing or empty 'text'");
+        return;
+    }
+
+    uint32_t color = 0xFFFFFF; /* default white */
+    if (cJSON_IsString(j_color) && j_color->valuestring[0]) {
+        color = (uint32_t)strtoul(j_color->valuestring, NULL, 16);
+    }
+
+    uint32_t bg_color = 0; /* 0 = no background */
+    if (cJSON_IsString(j_bg) && j_bg->valuestring[0]) {
+        bg_color = (uint32_t)strtoul(j_bg->valuestring, NULL, 16);
+    }
+
+    ESP_LOGI(TAG, "Msg cmd: color=0x%06lX bg=0x%06lX text=%.40s",
+             (unsigned long)color, (unsigned long)bg_color, j_text->valuestring);
+    ui_add_message(j_text->valuestring, color, bg_color);
+}
+
+static void handle_cmd_ask(cJSON *root)
+{
+    cJSON *j_rid   = cJSON_GetObjectItem(root, "rid");
+    cJSON *j_q     = cJSON_GetObjectItem(root, "q");
+    cJSON *j_opts  = cJSON_GetObjectItem(root, "opts");
+    cJSON *j_multi = cJSON_GetObjectItem(root, "multi");
+
+    if (!cJSON_IsString(j_rid) || !cJSON_IsString(j_q) || !cJSON_IsArray(j_opts)) {
+        ESP_LOGW(TAG, "ask cmd missing required fields");
+        return;
+    }
+
+    const char *opts[8];
+    int opt_count = 0;
+    cJSON *item;
+    cJSON_ArrayForEach(item, j_opts) {
+        if (cJSON_IsString(item) && opt_count < 8) {
+            opts[opt_count++] = item->valuestring;
+        }
+    }
+
+    bool multi = cJSON_IsTrue(j_multi);
+
+    cJSON *j_qidx  = cJSON_GetObjectItem(root, "qidx");
+    cJSON *j_qtotal = cJSON_GetObjectItem(root, "qtotal");
+    int qidx = cJSON_IsNumber(j_qidx) ? j_qidx->valueint : 0;
+    int qtotal = cJSON_IsNumber(j_qtotal) ? j_qtotal->valueint : 1;
+
+    ESP_LOGI(TAG, "Ask cmd: rid=%s q=%.40s opts=%d multi=%d qidx=%d qtotal=%d",
+             j_rid->valuestring, j_q->valuestring, opt_count, multi, qidx, qtotal);
+    ui_show_ask(j_rid->valuestring, j_q->valuestring, opts, opt_count, multi, qidx, qtotal);
+}
+
 static void handle_cmd_mode(cJSON *root)
 {
     cJSON *j_mode = cJSON_GetObjectItem(root, "mode");
@@ -131,16 +195,20 @@ static void handle_cmd_mode(cJSON *root)
     }
 }
 
-static void handle_rx_data(const uint8_t *data, size_t len)
+static void handle_cmd_session(cJSON *root)
 {
-    char buf[RX_BUF_SIZE];
-    size_t copy_len = len < sizeof(buf) - 1 ? len : sizeof(buf) - 1;
-    memcpy(buf, data, copy_len);
-    buf[copy_len] = '\0';
+    cJSON *j_name = cJSON_GetObjectItem(root, "name");
+    if (cJSON_IsString(j_name) && j_name->valuestring[0]) {
+        ESP_LOGI(TAG, "Session cmd: %s", j_name->valuestring);
+        ui_set_session(j_name->valuestring);
+    }
+}
 
-    cJSON *root = cJSON_Parse(buf);
+static void handle_rx_data(const char *line)
+{
+    cJSON *root = cJSON_Parse(line);
     if (!root) {
-        ESP_LOGD(TAG, "JSON parse failed: %s", buf);
+        ESP_LOGD(TAG, "JSON parse failed: %s", line);
         return;
     }
 
@@ -150,8 +218,14 @@ static void handle_rx_data(const uint8_t *data, size_t len)
             handle_cmd_led(root);
         } else if (strcmp(cmd->valuestring, "tool") == 0) {
             handle_cmd_tool(root);
+        } else if (strcmp(cmd->valuestring, "msg") == 0) {
+            handle_cmd_msg(root);
         } else if (strcmp(cmd->valuestring, "mode") == 0) {
             handle_cmd_mode(root);
+        } else if (strcmp(cmd->valuestring, "session") == 0) {
+            handle_cmd_session(root);
+        } else if (strcmp(cmd->valuestring, "ask") == 0) {
+            handle_cmd_ask(root);
         } else {
             ESP_LOGD(TAG, "Unknown cmd: %s", cmd->valuestring);
         }
@@ -160,12 +234,50 @@ static void handle_rx_data(const uint8_t *data, size_t len)
     cJSON_Delete(root);
 }
 
+/* CDC callback: only read bytes and forward to stream buffer (fast, no locks) */
 static void cdc_rx_callback(int itf, cdcacm_event_t *event)
 {
     size_t rx_size = 0;
-    esp_err_t ret = tinyusb_cdcacm_read(itf, s_rx_buf, sizeof(s_rx_buf) - 1, &rx_size);
-    if (ret == ESP_OK && rx_size > 0) {
-        handle_rx_data(s_rx_buf, rx_size);
+    esp_err_t ret = tinyusb_cdcacm_read(itf, s_rx_buf, sizeof(s_rx_buf), &rx_size);
+    if (ret != ESP_OK || rx_size == 0) return;
+    size_t sent = xStreamBufferSend(s_rx_stream, s_rx_buf, rx_size, 0);
+    if (sent < rx_size) {
+        ESP_LOGW(TAG, "StreamBuffer overflow: %d/%d bytes dropped",
+                 (int)(rx_size - sent), (int)rx_size);
+    }
+}
+
+/* Processing task: line buffering + JSON parse + UI update on its own stack */
+static void rx_process_task(void *arg)
+{
+    static char line_buf[LINE_BUF_SIZE];
+    size_t line_len = 0;
+    uint8_t tmp[256];
+    int msg_count = 0;
+
+    while (1) {
+        size_t n = xStreamBufferReceive(s_rx_stream, tmp, sizeof(tmp), portMAX_DELAY);
+        for (size_t i = 0; i < n; i++) {
+            char c = (char)tmp[i];
+            if (c == '\n') {
+                if (line_len > 0 && line_len < LINE_BUF_SIZE) {
+                    line_buf[line_len] = '\0';
+                    handle_rx_data(line_buf);
+                    if (++msg_count % 10 == 0) {
+                        ESP_LOGI(TAG, "rx_proc stack HWM: %d bytes free",
+                                 (int)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
+                    }
+                }
+                line_len = 0;
+            } else {
+                if (line_len < LINE_BUF_SIZE - 1) {
+                    line_buf[line_len++] = c;
+                } else if (line_len == LINE_BUF_SIZE - 1) {
+                    ESP_LOGW(TAG, "Line overflow, discarding");
+                    line_len = LINE_BUF_SIZE;
+                }
+            }
+        }
     }
 }
 
@@ -181,6 +293,10 @@ esp_err_t usb_serial_init(void)
 {
     ESP_LOGI(TAG, "Initializing USB CDC");
 
+    /* Create stream buffer for CDC RX decoupling */
+    s_rx_stream = xStreamBufferCreate(STREAM_BUF_SIZE, 1);
+    assert(s_rx_stream);
+
     const tinyusb_config_t tusb_cfg = TINYUSB_DEFAULT_CONFIG();
     ESP_RETURN_ON_ERROR(tinyusb_driver_install(&tusb_cfg), TAG, "TinyUSB driver install failed");
 
@@ -192,6 +308,9 @@ esp_err_t usb_serial_init(void)
         .callback_line_coding_changed = NULL,
     };
     ESP_RETURN_ON_ERROR(tinyusb_cdcacm_init(&acm_cfg), TAG, "CDC ACM init failed");
+
+    /* Spawn RX processing task (priority 4, below TinyUSB's 5) */
+    xTaskCreate(rx_process_task, "rx_proc", RX_TASK_STACK, NULL, 4, NULL);
 
     /* Register key event callback for USB reporting */
     ESP_RETURN_ON_ERROR(keys_register_callback(key_usb_callback), TAG, "USB callback register failed");
@@ -207,4 +326,32 @@ esp_err_t usb_serial_send(const char *data, size_t len)
     }
     tinyusb_cdcacm_write_queue(TINYUSB_CDC_ACM_0, (const uint8_t *)data, len);
     return tinyusb_cdcacm_write_flush(TINYUSB_CDC_ACM_0, pdMS_TO_TICKS(100));
+}
+
+void usb_serial_send_ask_answer(const char *rid, const int *sel, int sel_count)
+{
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "type", "ask_answer");
+    cJSON_AddStringToObject(root, "rid", rid);
+
+    cJSON *arr = cJSON_AddArrayToObject(root, "sel");
+    for (int i = 0; i < sel_count; i++) {
+        cJSON_AddItemToArray(arr, cJSON_CreateNumber(sel[i]));
+    }
+
+    char *json_str = cJSON_PrintUnformatted(root);
+    if (json_str) {
+        size_t len = strlen(json_str);
+        /* Append newline */
+        char *buf = malloc(len + 2);
+        if (buf) {
+            memcpy(buf, json_str, len);
+            buf[len] = '\n';
+            buf[len + 1] = '\0';
+            usb_serial_send(buf, len + 1);
+            free(buf);
+        }
+        cJSON_free(json_str);
+    }
+    cJSON_Delete(root);
 }

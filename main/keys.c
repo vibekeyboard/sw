@@ -204,7 +204,7 @@ esp_err_t keys_init(void)
     ESP_LOGI(TAG, "=== End GPIO diagnostic ===");
 
     /* Start scanning task */
-    BaseType_t ret = xTaskCreate(keys_scan_task, "keys_scan", 2048, NULL, 5, NULL);
+    BaseType_t ret = xTaskCreate(keys_scan_task, "keys_scan", 4096, NULL, 5, NULL);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create key scan task");
         return ESP_FAIL;

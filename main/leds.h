@@ -2,6 +2,7 @@
 
 #include "esp_err.h"
 #include <stdint.h>
+#include <stdbool.h>
 
 #define LED_COUNT 8
 
@@ -25,3 +26,13 @@ esp_err_t leds_refresh(void);
  * Turn off all LEDs.
  */
 esp_err_t leds_clear(void);
+
+/**
+ * Set/clear ask mode — suppresses default key-press LED effect.
+ */
+void leds_set_ask_mode(bool active);
+
+/**
+ * Update LEDs for ask mode: show selection state per option.
+ */
+void leds_ask_show(int opt_count, const bool *selected, int cursor);

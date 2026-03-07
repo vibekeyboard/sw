@@ -1,4 +1,6 @@
 #include "ui.h"
+#include "leds.h"
+#include "usb_serial.h"
 
 #include "esp_log.h"
 #include "esp_lvgl_port.h"
@@ -6,7 +8,7 @@
 
 #include <stdio.h>
 #include <string.h>
-#include "esp_random.h"
+#include <stdlib.h>
 
 static const char *TAG = "ui";
 
@@ -14,9 +16,8 @@ static const char *TAG = "ui";
 LV_FONT_DECLARE(font_extra_12);
 LV_FONT_DECLARE(font_extra_14);
 
-/* Chinese fonts (3000 common chars, 4bpp) */
-LV_FONT_DECLARE(font_chinese_12);
-LV_FONT_DECLARE(font_chinese_14);
+/* Chinese fonts loaded from flash partition */
+#include "font_loader.h"
 
 /* Runtime-writable copies with fallback chain */
 static lv_font_t s_font_12;
@@ -48,65 +49,46 @@ typedef enum {
     MODE_COUNT,
 } cc_mode_t;
 
-static cc_mode_t s_current_mode = MODE_PLAN;
+static cc_mode_t s_current_mode = MODE_NONE;
 
 static lv_obj_t *s_content = NULL;
 static lv_obj_t *s_subtitle = NULL;
 static lv_obj_t *s_footer_label = NULL;
 static lv_obj_t *s_key_toast = NULL;
 static lv_timer_t *s_toast_timer = NULL;
+static lv_obj_t *s_welcome = NULL;
 
-/* Claude Code-style fake activity messages */
-typedef struct {
-    const char *tool_text;    /* tool name, without bullet */
-    const char *result_line;  /* result line, dash prefix */
-    bool success;             /* true=green, false=red */
-} fake_activity_t;
+/* ── Ask mode state ── */
+static bool s_ask_active = false;
+static lv_obj_t *s_ask_panel = NULL;
+static char s_ask_rid[64];
+static char *s_ask_opts[8];
+static int s_ask_count = 0;
+static bool s_ask_multi = false;
+static int s_ask_cursor = 0;
+static bool s_ask_selected[8];
+static lv_obj_t *s_ask_opt_labels[8];   /* checkbox objects */
+static lv_obj_t *s_ask_opt_rows[8];
+static char *s_ask_question = NULL;
 
-/* ── Per-session fake activity data ── */
-static const fake_activity_t s_session0_acts[] = {
-    {"Read(main/ui.c)",                  "  - Read 287 lines",       true},
-    {"Edit(main/ui.c)",                  "  - +12 -3 lines",         true},
-    {"Bash(idf.py build)",               "  - Build passed",         true},
-    {"Grep(\"LV_FLEX\", main/*.c)",      "  - Found 8 matches",      true},
-    {"Read(sdkconfig.defaults)",          "  - Read 34 lines",        true},
-};
+/* Ask-mode indicator styles (checkbox / radio) */
+static lv_style_t s_style_cb;
+static lv_style_t s_style_cb_chk;
+static lv_style_t s_style_radio;
+static lv_style_t s_style_radio_chk;
 
-static const fake_activity_t s_session1_acts[] = {
-    {"Read(main/leds.c)",                "  - Read 98 lines",        true},
-    {"Grep(\"WS2816\", main/*.c)",       "  - Found 4 matches",      true},
-    {"Edit(main/leds.c)",                "  - +5 -1 lines",          true},
-    {"Bash(idf.py build)",               "  - Build failed: 1 error", false},
-};
+static void ui_ask_refresh_highlight(void);
+static void ui_ask_submit(void);
+static void ui_ask_handle_input(const key_event_t *event);
 
-static const fake_activity_t s_session2_acts[] = {
-    {"Read(main/usb_serial.c)",          "  - Read 156 lines",       true},
-    {"Grep(\"CDC\", main/*.c)",          "  - Found 6 matches",      true},
-    {"Edit(main/usb_serial.c)",          "  - +8 -2 lines",          true},
-    {"Bash(idf.py build)",               "  - Build passed",         true},
-};
-
-static const fake_activity_t s_session3_acts[] = {
-    {"Read(src/auth/jwt.ts)",            "  - Read 234 lines",       true},
-    {"Grep(\"token\", src/**/*.ts)",     "  - Found 18 matches",     true},
-    {"Bash(npm test)",                   "  - 2 tests failed",       false},
-    {"Edit(src/auth/jwt.ts)",            "  - +15 -4 lines",         true},
-};
-
-typedef struct {
-    const char *name;
-    const fake_activity_t *activities;
-    uint8_t activity_count;
-} fake_session_t;
-
-#define SESSION_COUNT 4
-static const fake_session_t s_sessions[SESSION_COUNT] = {
-    {"vibekeyboard \xe2\x80\x94 UI layout",     s_session0_acts, sizeof(s_session0_acts)/sizeof(s_session0_acts[0])},
-    {"vibekeyboard \xe2\x80\x94 LED driver",     s_session1_acts, sizeof(s_session1_acts)/sizeof(s_session1_acts[0])},
-    {"vibekeyboard \xe2\x80\x94 USB protocol",   s_session2_acts, sizeof(s_session2_acts)/sizeof(s_session2_acts[0])},
-    {"api-server \xe2\x80\x94 auth module",      s_session3_acts, sizeof(s_session3_acts)/sizeof(s_session3_acts[0])},
-};
-static int s_current_session = 0;
+static void ui_dismiss_welcome(void)
+{
+    if (!s_welcome) return;
+    lv_obj_delete(s_welcome);
+    s_welcome = NULL;
+    lv_obj_set_flex_align(s_content,
+        LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+}
 
 static lv_color_t hex_to_color(uint32_t hex)
 {
@@ -141,92 +123,20 @@ static void toast_timer_cb(lv_timer_t *timer)
     lv_timer_delete(timer);
 }
 
-static void ui_add_activity(const fake_activity_t *act)
-{
-    if (!s_content) return;
-    if (lvgl_port_lock(0)) {
-        /* Remove oldest children if over limit (activity = 2 children: row + result) */
-        while (lv_obj_get_child_count(s_content) >= MAX_MESSAGES - 1) {
-            lv_obj_delete(lv_obj_get_child(s_content, 0));
-        }
-
-        /* Row container for bullet + tool text */
-        lv_obj_t *row = lv_obj_create(s_content);
-        lv_obj_set_width(row, LV_PCT(100));
-        lv_obj_set_height(row, LV_SIZE_CONTENT);
-        lv_obj_set_layout(row, LV_LAYOUT_FLEX);
-        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_START);
-        /* Strip default container styling */
-        lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
-        lv_obj_set_style_border_width(row, 0, 0);
-        lv_obj_set_style_pad_all(row, 0, 0);
-        lv_obj_set_style_pad_gap(row, 2, 0);
-
-        /* Bullet: • */
-        lv_obj_t *bullet = lv_label_create(row);
-        lv_label_set_text(bullet, "\xe2\x80\xa2");
-        lv_obj_set_style_text_font(bullet, &lv_font_montserrat_22, 0);
-        uint32_t bullet_color = act->success ? COLOR_SUCCESS : COLOR_FAILURE;
-        lv_obj_set_style_text_color(bullet, hex_to_color(bullet_color), 0);
-
-        /* Tool text */
-        lv_obj_t *text = lv_label_create(row);
-        lv_label_set_text(text, act->tool_text);
-        lv_obj_set_style_text_font(text, &s_font_14, 0);
-        lv_obj_set_style_text_color(text, hex_to_color(COLOR_TEXT), 0);
-
-        /* Result line */
-        lv_obj_t *result = lv_label_create(s_content);
-        lv_label_set_text(result, act->result_line);
-        lv_obj_set_width(result, LV_PCT(100));
-        lv_obj_set_style_text_font(result, &s_font_14, 0);
-        lv_obj_set_style_text_color(result, hex_to_color(COLOR_DIM), 0);
-
-        lv_obj_scroll_to_y(s_content, LV_COORD_MAX, LV_ANIM_ON);
-        lvgl_port_unlock();
-    }
-}
-
-static void ui_switch_session(int direction)
-{
-    s_current_session = (s_current_session + direction + SESSION_COUNT) % SESSION_COUNT;
-    const fake_session_t *sess = &s_sessions[s_current_session];
-
-    if (lvgl_port_lock(0)) {
-        /* Update header subtitle */
-        lv_label_set_text(s_subtitle, sess->name);
-
-        /* Clear content area */
-        lv_obj_clean(s_content);
-
-        /* Session title */
-        lv_obj_t *title = lv_label_create(s_content);
-        char title_buf[64];
-        snprintf(title_buf, sizeof(title_buf), "* Session: %s", sess->name);
-        lv_label_set_text(title, title_buf);
-        lv_obj_set_width(title, LV_PCT(100));
-        lv_label_set_long_mode(title, LV_LABEL_LONG_WRAP);
-        lv_obj_set_style_text_color(title, hex_to_color(COLOR_BRAND), 0);
-        lv_obj_set_style_text_font(title, &s_font_14, 0);
-
-        lvgl_port_unlock();
-    }
-
-    /* Add session activities */
-    for (int i = 0; i < sess->activity_count; i++) {
-        ui_add_activity(&sess->activities[i]);
-    }
-}
-
 esp_err_t ui_init(void)
 {
-    /* Build fallback chain: Montserrat → extra (em-dash etc.) → Chinese */
+    /* Load Chinese fonts from flash partition (mmap, zero-copy) */
+    esp_err_t flerr = font_loader_init();
+    if (flerr != ESP_OK) {
+        ESP_LOGE(TAG, "font_loader_init failed: %s", esp_err_to_name(flerr));
+    }
+
+    /* Build fallback chain: Montserrat → extra (em-dash etc.) → Chinese (mmap) */
     s_font_extra_12 = font_extra_12;
-    s_font_extra_12.fallback = &font_chinese_12;
+    s_font_extra_12.fallback = font_loader_get(0);  /* 12px */
 
     s_font_extra_14 = font_extra_14;
-    s_font_extra_14.fallback = &font_chinese_14;
+    s_font_extra_14.fallback = font_loader_get(1);  /* 14px */
 
     s_font_12 = lv_font_montserrat_12;
     s_font_12.fallback = &s_font_extra_12;
@@ -265,7 +175,7 @@ esp_err_t ui_init(void)
     lv_obj_set_style_text_font(title, &lv_font_unscii_16, 0);
 
     s_subtitle = lv_label_create(header);
-    lv_label_set_text(s_subtitle, s_sessions[s_current_session].name);
+    lv_label_set_text(s_subtitle, "");
     lv_obj_set_style_text_color(s_subtitle, hex_to_color(COLOR_DIM), 0);
     lv_obj_set_style_text_font(s_subtitle, &s_font_12, 0);
 
@@ -334,69 +244,102 @@ esp_err_t ui_init(void)
     lv_obj_set_style_text_font(s_key_toast, &s_font_12, 0);
     lv_obj_set_flex_grow(s_key_toast, 0);
 
-    /* Show default session content (lock already held by caller) */
-    {
-        const fake_session_t *sess = &s_sessions[s_current_session];
-        lv_obj_t *stitle = lv_label_create(s_content);
-        char sbuf[64];
-        snprintf(sbuf, sizeof(sbuf), "* Session: %s", sess->name);
-        lv_label_set_text(stitle, sbuf);
-        lv_obj_set_width(stitle, LV_PCT(100));
-        lv_label_set_long_mode(stitle, LV_LABEL_LONG_WRAP);
-        lv_obj_set_style_text_color(stitle, hex_to_color(COLOR_BRAND), 0);
-        lv_obj_set_style_text_font(stitle, &s_font_14, 0);
+    /* ── Welcome splash: centered in content ── */
+    lv_obj_set_flex_align(s_content,
+        LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-        for (int i = 0; i < sess->activity_count; i++) {
-            const fake_activity_t *act = &sess->activities[i];
+    s_welcome = lv_obj_create(s_content);
+    lv_obj_set_size(s_welcome, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_layout(s_welcome, LV_LAYOUT_FLEX);
+    lv_obj_set_flex_flow(s_welcome, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(s_welcome,
+        LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_bg_opa(s_welcome, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_welcome, 0, 0);
+    lv_obj_set_style_pad_all(s_welcome, 0, 0);
+    lv_obj_set_style_pad_gap(s_welcome, 12, 0);
 
-            /* Row container for bullet + tool text */
-            lv_obj_t *row = lv_obj_create(s_content);
-            lv_obj_set_width(row, LV_PCT(100));
-            lv_obj_set_height(row, LV_SIZE_CONTENT);
-            lv_obj_set_layout(row, LV_LAYOUT_FLEX);
-            lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-            lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_START);
-            lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
-            lv_obj_set_style_border_width(row, 0, 0);
-            lv_obj_set_style_pad_all(row, 0, 0);
-            lv_obj_set_style_pad_gap(row, 2, 0);
+    /* Main title */
+    lv_obj_t *wtitle = lv_label_create(s_welcome);
+    lv_label_set_text(wtitle, "READY TO VIBE?");
+    lv_obj_set_style_text_font(wtitle, &lv_font_unscii_16, 0);
+    lv_obj_set_style_text_color(wtitle, hex_to_color(COLOR_BRAND), 0);
 
-            lv_obj_t *bullet = lv_label_create(row);
-            lv_label_set_text(bullet, "\xe2\x80\xa2");
-            lv_obj_set_style_text_font(bullet, &lv_font_montserrat_22, 0);
-            uint32_t bullet_color = act->success ? COLOR_SUCCESS : COLOR_FAILURE;
-            lv_obj_set_style_text_color(bullet, hex_to_color(bullet_color), 0);
+    /* Subtitle badge */
+    lv_obj_t *badge = lv_obj_create(s_welcome);
+    lv_obj_set_size(badge, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_color(badge, hex_to_color(COLOR_BRAND), 0);
+    lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(badge, 4, 0);
+    lv_obj_set_style_pad_hor(badge, 8, 0);
+    lv_obj_set_style_pad_ver(badge, 3, 0);
+    lv_obj_set_style_border_width(badge, 0, 0);
 
-            lv_obj_t *text = lv_label_create(row);
-            lv_label_set_text(text, act->tool_text);
-            lv_obj_set_style_text_font(text, &s_font_14, 0);
-            lv_obj_set_style_text_color(text, hex_to_color(COLOR_TEXT), 0);
+    lv_obj_t *wsub = lv_label_create(badge);
+    lv_label_set_text(wsub, "Waiting for connection...");
+    lv_obj_set_style_text_font(wsub, &s_font_12, 0);
+    lv_obj_set_style_text_color(wsub, hex_to_color(COLOR_BG), 0);
 
-            lv_obj_t *result = lv_label_create(s_content);
-            lv_label_set_text(result, act->result_line);
-            lv_obj_set_width(result, LV_PCT(100));
-            lv_obj_set_style_text_font(result, &s_font_14, 0);
-            lv_obj_set_style_text_color(result, hex_to_color(COLOR_DIM), 0);
-        }
-    }
+    /* Ask mode indicator styles (initialized once) */
+    lv_style_init(&s_style_cb);
+    lv_style_set_border_color(&s_style_cb, hex_to_color(COLOR_DIM));
+    lv_style_set_border_width(&s_style_cb, 2);
+    lv_style_set_radius(&s_style_cb, 2);
+    lv_style_set_pad_all(&s_style_cb, 3);
+    lv_style_set_bg_opa(&s_style_cb, LV_OPA_TRANSP);
+
+    lv_style_init(&s_style_cb_chk);
+    lv_style_set_bg_color(&s_style_cb_chk, hex_to_color(COLOR_SUCCESS));
+    lv_style_set_bg_opa(&s_style_cb_chk, LV_OPA_COVER);
+    lv_style_set_border_color(&s_style_cb_chk, hex_to_color(COLOR_SUCCESS));
+
+    lv_style_init(&s_style_radio);
+    lv_style_set_border_color(&s_style_radio, hex_to_color(COLOR_DIM));
+    lv_style_set_border_width(&s_style_radio, 2);
+    lv_style_set_radius(&s_style_radio, LV_RADIUS_CIRCLE);
+    lv_style_set_pad_all(&s_style_radio, 3);
+    lv_style_set_bg_opa(&s_style_radio, LV_OPA_TRANSP);
+
+    lv_style_init(&s_style_radio_chk);
+    lv_style_set_bg_color(&s_style_radio_chk, hex_to_color(COLOR_SUCCESS));
+    lv_style_set_bg_opa(&s_style_radio_chk, LV_OPA_COVER);
+    lv_style_set_border_color(&s_style_radio_chk, hex_to_color(COLOR_SUCCESS));
+    lv_style_set_bg_image_src(&s_style_radio_chk, NULL);
 
     ESP_LOGI(TAG, "Terminal UI initialized");
     return ESP_OK;
 }
 
-void ui_add_message(const char *text, uint32_t color_hex)
+void ui_add_message(const char *text, uint32_t color_hex, uint32_t bg_color_hex)
 {
     if (s_content == NULL) {
         return;
     }
 
-    if (lvgl_port_lock(0)) {
+    if (lvgl_port_lock(1000)) {
+        ui_dismiss_welcome();
         /* Remove oldest if over limit */
         if (lv_obj_get_child_count(s_content) >= MAX_MESSAGES) {
             lv_obj_delete(lv_obj_get_child(s_content, 0));
         }
 
-        lv_obj_t *label = lv_label_create(s_content);
+        lv_obj_t *parent = s_content;
+
+        if (bg_color_hex != 0) {
+            /* Create a background container for user messages */
+            lv_obj_t *box = lv_obj_create(s_content);
+            lv_obj_set_width(box, LV_PCT(100));
+            lv_obj_set_height(box, LV_SIZE_CONTENT);
+            lv_obj_set_style_bg_color(box, hex_to_color(bg_color_hex), 0);
+            lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+            lv_obj_set_style_radius(box, 4, 0);
+            lv_obj_set_style_pad_all(box, 4, 0);
+            lv_obj_set_style_border_width(box, 0, 0);
+            lv_obj_clear_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+            parent = box;
+        }
+
+        lv_obj_t *label = lv_label_create(parent);
         lv_label_set_text(label, text);
         lv_obj_set_width(label, LV_PCT(100));
         lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
@@ -412,7 +355,8 @@ void ui_add_message(const char *text, uint32_t color_hex)
 void ui_set_session(const char *name)
 {
     if (!s_subtitle || !name) return;
-    if (lvgl_port_lock(0)) {
+    if (lvgl_port_lock(1000)) {
+        ui_dismiss_welcome();
         lv_label_set_text(s_subtitle, name);
         lvgl_port_unlock();
     }
@@ -423,7 +367,8 @@ void ui_add_tool_activity(const char *toolname, const char *args,
                           const char **results, int result_count)
 {
     if (!s_content) return;
-    if (lvgl_port_lock(0)) {
+    if (lvgl_port_lock(1000)) {
+        ui_dismiss_welcome();
         /* Remove oldest children if over limit */
         while (lv_obj_get_child_count(s_content) >= MAX_MESSAGES - 1) {
             lv_obj_delete(lv_obj_get_child(s_content, 0));
@@ -486,7 +431,8 @@ void ui_set_mode(const char *mode_name)
     else                                        mode = MODE_NONE;
 
     s_current_mode = mode;
-    if (lvgl_port_lock(0)) {
+    if (lvgl_port_lock(1000)) {
+        ui_dismiss_welcome();
         ui_update_mode_display();
         lvgl_port_unlock();
     }
@@ -494,13 +440,9 @@ void ui_set_mode(const char *mode_name)
 
 void ui_on_key_event(const key_event_t *event)
 {
-    /* Rotary left/right → switch session (press event only) */
-    if (event->id == ROTARY_LEFT && event->type == KEY_EVENT_PRESS) {
-        ui_switch_session(-1);
-        return;
-    }
-    if (event->id == ROTARY_RIGHT && event->type == KEY_EVENT_PRESS) {
-        ui_switch_session(+1);
+    /* Ask mode intercept — all input goes to ask handler */
+    if (s_ask_active) {
+        ui_ask_handle_input(event);
         return;
     }
 
@@ -538,10 +480,287 @@ void ui_on_key_event(const key_event_t *event)
         lvgl_port_unlock();
     }
 
-    /* Show random activity from current session on mechanical key press */
-    if (event->type == KEY_EVENT_PRESS && event->id < KEY_COUNT) {
-        const fake_session_t *sess = &s_sessions[s_current_session];
-        uint32_t idx = esp_random() % sess->activity_count;
-        ui_add_activity(&sess->activities[idx]);
+}
+
+/* ── AskUserQuestion implementation ── */
+
+bool ui_is_ask_active(void)
+{
+    return s_ask_active;
+}
+
+static void ui_ask_cleanup(void)
+{
+    for (int i = 0; i < s_ask_count; i++) {
+        free(s_ask_opts[i]);
+        s_ask_opts[i] = NULL;
+        s_ask_opt_labels[i] = NULL;
+        s_ask_opt_rows[i] = NULL;
     }
+    free(s_ask_question);
+    s_ask_question = NULL;
+    s_ask_count = 0;
+}
+
+static void ui_ask_refresh_highlight(void)
+{
+    for (int i = 0; i < s_ask_count; i++) {
+        lv_obj_t *cb = s_ask_opt_labels[i];
+
+        /* Checked state via LVGL state flag */
+        if (s_ask_selected[i]) {
+            lv_obj_add_state(cb, LV_STATE_CHECKED);
+            lv_obj_set_style_text_color(cb, hex_to_color(COLOR_SUCCESS), LV_PART_MAIN);
+        } else {
+            lv_obj_remove_state(cb, LV_STATE_CHECKED);
+            lv_obj_set_style_text_color(cb, hex_to_color(COLOR_TEXT), LV_PART_MAIN);
+        }
+
+        /* Cursor row highlight */
+        if (i == s_ask_cursor) {
+            lv_obj_set_style_bg_color(s_ask_opt_rows[i], hex_to_color(0x1A1210), 0);
+            lv_obj_set_style_bg_opa(s_ask_opt_rows[i], LV_OPA_COVER, 0);
+        } else {
+            lv_obj_set_style_bg_opa(s_ask_opt_rows[i], LV_OPA_TRANSP, 0);
+        }
+    }
+
+    leds_ask_show(s_ask_count, s_ask_selected, s_ask_cursor);
+}
+
+static void ui_ask_submit(void)
+{
+    int sel[8];
+    int sel_count = 0;
+    char answer_buf[256] = "";
+    int off = 0;
+
+    for (int i = 0; i < s_ask_count; i++) {
+        if (s_ask_selected[i]) {
+            sel[sel_count++] = i;
+            if (off > 0 && off < (int)sizeof(answer_buf) - 2) {
+                answer_buf[off++] = ',';
+                answer_buf[off++] = ' ';
+            }
+            int n = snprintf(answer_buf + off, sizeof(answer_buf) - off, "%s", s_ask_opts[i]);
+            if (n > 0) off += n;
+        }
+    }
+
+    /* Save rid locally before cleanup overwrites s_ask_rid */
+    char rid_copy[64];
+    memcpy(rid_copy, s_ask_rid, sizeof(rid_copy));
+
+    s_ask_active = false;
+
+    if (lvgl_port_lock(0)) {
+        /* Remove ask panel */
+        if (s_ask_panel) {
+            lv_obj_delete(s_ask_panel);
+            s_ask_panel = NULL;
+        }
+
+        /* Show summary in content */
+        char summary[320];
+        snprintf(summary, sizeof(summary), "Q: %s -> %s",
+                 s_ask_question ? s_ask_question : "?", answer_buf);
+
+        lv_obj_t *label = lv_label_create(s_content);
+        lv_label_set_text(label, summary);
+        lv_obj_set_width(label, LV_PCT(100));
+        lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+        lv_obj_set_style_text_color(label, hex_to_color(COLOR_SUCCESS), 0);
+        lv_obj_set_style_text_font(label, &s_font_12, 0);
+
+        lv_obj_scroll_to_y(s_content, LV_COORD_MAX, LV_ANIM_ON);
+        lvgl_port_unlock();
+    }
+
+    /* Restore LEDs */
+    leds_set_ask_mode(false);
+    leds_clear();
+    leds_refresh();
+
+    ui_ask_cleanup();
+
+    /* Send answer last — this triggers bridge to send next question */
+    usb_serial_send_ask_answer(rid_copy, sel, sel_count);
+}
+
+static void ui_ask_handle_input(const key_event_t *event)
+{
+    if (event->type != KEY_EVENT_PRESS) return;
+    if (s_ask_count <= 0) return;
+
+    bool need_lock = false;
+
+    if (event->id == ROTARY_LEFT) {
+        s_ask_cursor = (s_ask_cursor - 1 + s_ask_count) % s_ask_count;
+        need_lock = true;
+    } else if (event->id == ROTARY_RIGHT) {
+        s_ask_cursor = (s_ask_cursor + 1) % s_ask_count;
+        need_lock = true;
+    } else if (event->id == ROTARY_CLICK) {
+        if (s_ask_multi) {
+            s_ask_selected[s_ask_cursor] = !s_ask_selected[s_ask_cursor];
+            need_lock = true;
+        } else {
+            s_ask_selected[s_ask_cursor] = true;
+            if (lvgl_port_lock(0)) {
+                ui_ask_refresh_highlight();
+                lvgl_port_unlock();
+            }
+            ui_ask_submit();
+            return;
+        }
+    } else if (event->id < KEY_COUNT) {
+        int opt_idx = event->id;
+        /* Multi-select: Key 8 (id=7) submits if opt_count < 8 */
+        if (s_ask_multi && opt_idx == 7 && s_ask_count < 8) {
+            ui_ask_submit();
+            return;
+        }
+        if (opt_idx < s_ask_count) {
+            if (s_ask_multi) {
+                s_ask_selected[opt_idx] = !s_ask_selected[opt_idx];
+                s_ask_cursor = opt_idx;
+                need_lock = true;
+            } else {
+                s_ask_selected[opt_idx] = true;
+                s_ask_cursor = opt_idx;
+                if (lvgl_port_lock(0)) {
+                    ui_ask_refresh_highlight();
+                    lvgl_port_unlock();
+                }
+                ui_ask_submit();
+                return;
+            }
+        }
+    }
+
+    if (need_lock && lvgl_port_lock(0)) {
+        ui_ask_refresh_highlight();
+        lvgl_port_unlock();
+    }
+}
+
+void ui_show_ask(const char *rid, const char *question,
+                 const char **options, int opt_count, bool multi_select,
+                 int q_index, int q_total)
+{
+    if (!s_content || opt_count <= 0 || opt_count > 8) return;
+
+    /* Clean up any previous ask */
+    if (s_ask_active) {
+        s_ask_active = false;
+        ui_ask_cleanup();
+        if (s_ask_panel && lvgl_port_lock(1000)) {
+            lv_obj_delete(s_ask_panel);
+            s_ask_panel = NULL;
+            lvgl_port_unlock();
+        }
+    }
+
+    /* Store state */
+    strncpy(s_ask_rid, rid, sizeof(s_ask_rid) - 1);
+    s_ask_rid[sizeof(s_ask_rid) - 1] = '\0';
+    s_ask_count = opt_count;
+    s_ask_multi = multi_select;
+    s_ask_cursor = 0;
+    s_ask_question = strdup(question);
+    memset(s_ask_selected, 0, sizeof(s_ask_selected));
+
+    for (int i = 0; i < opt_count; i++) {
+        s_ask_opts[i] = strdup(options[i]);
+    }
+
+    if (!lvgl_port_lock(1000)) return;
+
+    ui_dismiss_welcome();
+
+    /* Create overlay panel */
+    s_ask_panel = lv_obj_create(s_content);
+    lv_obj_remove_flag(s_ask_panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(s_ask_panel, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_pos(s_ask_panel, 0, 0);
+    lv_obj_add_flag(s_ask_panel, LV_OBJ_FLAG_FLOATING);
+    lv_obj_set_style_bg_color(s_ask_panel, hex_to_color(COLOR_BG), 0);
+    lv_obj_set_style_bg_opa(s_ask_panel, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_ask_panel, 0, 0);
+    lv_obj_set_style_radius(s_ask_panel, 0, 0);
+    lv_obj_set_style_pad_all(s_ask_panel, 6, 0);
+    lv_obj_set_style_pad_gap(s_ask_panel, 3, 0);
+    lv_obj_set_layout(s_ask_panel, LV_LAYOUT_FLEX);
+    lv_obj_set_flex_flow(s_ask_panel, LV_FLEX_FLOW_COLUMN);
+
+    /* Question label with progress indicator */
+    lv_obj_t *q_label = lv_label_create(s_ask_panel);
+    if (q_total > 1) {
+        char q_buf[256];
+        snprintf(q_buf, sizeof(q_buf), "[%d/%d] %s", q_index + 1, q_total, question);
+        lv_label_set_text(q_label, q_buf);
+    } else {
+        lv_label_set_text(q_label, question);
+    }
+    lv_obj_set_width(q_label, LV_PCT(100));
+    lv_label_set_long_mode(q_label, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_color(q_label, hex_to_color(COLOR_BRAND), 0);
+    lv_obj_set_style_text_font(q_label, &s_font_14, 0);
+
+    /* Option rows with LVGL checkbox/radio */
+    for (int i = 0; i < opt_count; i++) {
+        lv_obj_t *row = lv_obj_create(s_ask_panel);
+        lv_obj_set_width(row, LV_PCT(100));
+        lv_obj_set_height(row, LV_SIZE_CONTENT);
+        lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(row, 0, 0);
+        lv_obj_set_style_radius(row, 3, 0);
+        lv_obj_set_style_pad_all(row, 2, 0);
+        lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        s_ask_opt_rows[i] = row;
+
+        lv_obj_t *cb = lv_checkbox_create(row);
+        char buf[128];
+        snprintf(buf, sizeof(buf), "%d. %s", i + 1, options[i]);
+        lv_checkbox_set_text(cb, buf);
+        lv_obj_set_style_text_color(cb, hex_to_color(COLOR_TEXT), LV_PART_MAIN);
+        lv_obj_set_style_text_font(cb, &s_font_12, LV_PART_MAIN);
+
+        if (multi_select) {
+            lv_obj_add_style(cb, &s_style_cb, LV_PART_INDICATOR);
+            lv_obj_add_style(cb, &s_style_cb_chk, LV_PART_INDICATOR | LV_STATE_CHECKED);
+        } else {
+            lv_obj_add_style(cb, &s_style_radio, LV_PART_INDICATOR);
+            lv_obj_add_style(cb, &s_style_radio_chk, LV_PART_INDICATOR | LV_STATE_CHECKED);
+        }
+
+        s_ask_opt_labels[i] = cb;
+    }
+
+    /* Hint label */
+    lv_obj_t *hint = lv_label_create(s_ask_panel);
+    if (multi_select) {
+        if (opt_count < 8) {
+            lv_label_set_text(hint, "Key toggle | Rotary select | Key 8 submit");
+        } else {
+            lv_label_set_text(hint, "Key toggle | Rotary click submit");
+        }
+    } else {
+        lv_label_set_text(hint, "Key/Rotary click = select & submit");
+    }
+    lv_obj_set_width(hint, LV_PCT(100));
+    lv_obj_set_style_text_color(hint, hex_to_color(COLOR_DIM), 0);
+    lv_obj_set_style_text_font(hint, &s_font_12, 0);
+
+    /* Highlight cursor row */
+    ui_ask_refresh_highlight();
+
+    lvgl_port_unlock();
+
+    /* Activate ask mode */
+    s_ask_active = true;
+    leds_set_ask_mode(true);
+    leds_ask_show(opt_count, s_ask_selected, s_ask_cursor);
+
+    ESP_LOGI(TAG, "Ask shown: %s (%d opts, multi=%d)", question, opt_count, multi_select);
 }

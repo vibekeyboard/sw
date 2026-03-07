@@ -25,9 +25,13 @@ static const uint8_t colors[][3] = {
 #define NUM_COLORS (sizeof(colors) / sizeof(colors[0]))
 
 static uint8_t s_color_idx = 0;
+static bool s_ask_mode = false;
 
 static void key_led_callback(const key_event_t *event)
 {
+    /* Suppress default effect while in ask mode */
+    if (s_ask_mode) return;
+
     /* Only react to mechanical keys (0-7) */
     if (event->id >= LED_COUNT) {
         return;
@@ -95,4 +99,27 @@ esp_err_t leds_refresh(void)
 esp_err_t leds_clear(void)
 {
     return led_strip_clear(s_strip);
+}
+
+void leds_set_ask_mode(bool active)
+{
+    s_ask_mode = active;
+}
+
+void leds_ask_show(int opt_count, const bool *selected, int cursor)
+{
+    for (int i = 0; i < LED_COUNT; i++) {
+        if (i < opt_count) {
+            if (selected[i]) {
+                led_strip_set_pixel(s_strip, i, 0, 80, 0);       /* green = selected */
+            } else if (i == cursor) {
+                led_strip_set_pixel(s_strip, i, 80, 30, 20);     /* terracotta = cursor */
+            } else {
+                led_strip_set_pixel(s_strip, i, 15, 8, 5);       /* dim = available */
+            }
+        } else {
+            led_strip_set_pixel(s_strip, i, 0, 0, 0);
+        }
+    }
+    led_strip_refresh(s_strip);
 }
