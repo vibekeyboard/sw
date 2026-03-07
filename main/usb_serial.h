@@ -3,6 +3,7 @@
 #include "esp_err.h"
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 
 /**
  * Initialize USB CDC serial.
@@ -16,7 +17,20 @@ esp_err_t usb_serial_init(void);
 esp_err_t usb_serial_send(const char *data, size_t len);
 
 /**
- * Send ask answer back to Bridge.
- * sel: array of selected option indices, sel_count: number of selections.
+ * Per-question answer entry for multi-question ask.
  */
-void usb_serial_send_ask_answer(const char *rid, const int *sel, int sel_count);
+typedef struct {
+    int sel[8];
+    int count;
+} usb_ask_answer_t;
+
+/**
+ * Send multi-question ask answers back to Bridge.
+ */
+void usb_serial_send_ask_answers(const char *sid, const char *rid,
+                                 const usb_ask_answer_t *answers, int q_count);
+
+/**
+ * Notify bridge of device-side session switch.
+ */
+void usb_serial_send_session_switch(const char *sid);

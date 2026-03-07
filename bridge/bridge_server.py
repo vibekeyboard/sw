@@ -4,6 +4,8 @@
 Connects to remote-control-server via WebSocket to receive real-time Claude Code
 session events, then forwards filtered tool activity and mode changes to the
 keyboard device over USB CDC serial.
+
+Supports multiple concurrent sessions with independent WebSocket connections.
 """
 
 import argparse
@@ -17,6 +19,7 @@ import serial
 import serial.tools.list_ports
 
 ESPRESSIF_VID = 0x303A
+SESSION_POLL_INTERVAL = 10  # seconds
 
 
 class BridgeServer:
@@ -43,10 +46,10 @@ class BridgeServer:
             self.ser.close()
             print("Disconnected")
 
-    def send_tool_activity(self, session_id, badge_color, toolname, tool_args, tool_results=None):
+    def send_tool_activity(self, sid, badge_color, toolname, tool_args, tool_results=None):
         msg = {
             "cmd": "tool",
-            "sid": session_id,
+            "sid": sid,
             "color": badge_color,
             "name": toolname,
             "args": tool_args,
@@ -55,31 +58,33 @@ class BridgeServer:
         self._send_json(msg)
 
     def send_led(self, led_id, r, g, b):
-        msg = {"cmd": "led", "id": led_id, "r": r, "g": g, "b": b}
-        self._send_json(msg)
+        self._send_json({"cmd": "led", "id": led_id, "r": r, "g": g, "b": b})
 
-    def send_message(self, text, color="FFFFFF", bg=None):
-        msg = {"cmd": "msg", "text": text, "color": color}
+    def send_message(self, sid, text, color="FFFFFF", bg=None):
+        msg = {"cmd": "msg", "sid": sid, "text": text, "color": color}
         if bg:
             msg["bg"] = bg
         self._send_json(msg)
 
-    def send_session(self, name):
-        self._send_json({"cmd": "session", "name": name})
+    def send_sessions(self, session_list):
+        """Send session list to device.
+        session_list: [{"sid": "...", "name": "..."}, ...]
+        """
+        self._send_json({"cmd": "sessions", "list": session_list})
 
-    def send_mode(self, mode):
+    def send_mode(self, sid, mode):
         """mode: 'plan' / 'bypass' / 'accept' / 'none'"""
-        self._send_json({"cmd": "mode", "mode": mode})
+        self._send_json({"cmd": "mode", "sid": sid, "mode": mode})
 
-    def send_ask(self, rid, question, options, multi_select, q_index=0, q_total=1):
+    def send_ask_multi(self, sid, rid, questions):
+        """Send all questions at once.
+        questions: [{"q": "...", "opts": [...], "multi": bool}, ...]
+        """
         self._send_json({
             "cmd": "ask",
+            "sid": sid,
             "rid": rid,
-            "q": question,
-            "opts": options,
-            "multi": multi_select,
-            "qidx": q_index,
-            "qtotal": q_total,
+            "questions": questions,
         })
 
     def _send_json(self, obj):
@@ -90,7 +95,7 @@ class BridgeServer:
             print(f"  Write queue full, dropping: {line[:40]}...")
 
     def _writer_loop(self):
-        CHUNK = 64  # match USB CDC endpoint size
+        CHUNK = 64
         while True:
             data = self._write_queue.get()
             if data is None:
@@ -120,7 +125,9 @@ class BridgeServer:
 
 
 class EventProcessor:
-    """Extract device commands from remote-control-server WS events."""
+    """Extract device commands from remote-control-server WS events.
+    One instance per session.
+    """
 
     TOOL_COLORS = {
         "Read": "4EC9B0",
@@ -141,11 +148,13 @@ class EventProcessor:
         "dontAsk": "none",
     }
 
-    def __init__(self, bridge: BridgeServer, session_id=None, server_url=None):
+    def __init__(self, bridge: BridgeServer, session_id: str, short_sid: str,
+                 server_url: str):
         self.bridge = bridge
+        self.session_id = session_id
+        self.short_sid = short_sid
+        self.server_url = server_url
         self.session_name = None
-        self._session_id = session_id
-        self._server_url = server_url
         self.pending_ask = None
 
     def process_event(self, event: dict):
@@ -169,19 +178,18 @@ class EventProcessor:
             mode = event.get("permissionMode")
             if mode:
                 device_mode = self.MODE_MAP.get(mode, "none")
-                self.bridge.send_mode(device_mode)
-                print(f"  Mode: {mode} -> {device_mode}")
+                self.bridge.send_mode(self.short_sid, device_mode)
+                print(f"  [{self.short_sid}] Mode: {mode} -> {device_mode}")
             cwd = event.get("cwd", "")
             if cwd:
                 self.session_name = cwd.rsplit("/", 1)[-1]
-                self.bridge.send_session(self.session_name)
-                print(f"  Session: {self.session_name}")
+                print(f"  [{self.short_sid}] Session: {self.session_name}")
         elif subtype == "status":
             mode = event.get("permissionMode")
             if mode:
                 device_mode = self.MODE_MAP.get(mode, "none")
-                self.bridge.send_mode(device_mode)
-                print(f"  Mode changed: {mode} -> {device_mode}")
+                self.bridge.send_mode(self.short_sid, device_mode)
+                print(f"  [{self.short_sid}] Mode changed: {mode} -> {device_mode}")
 
     def _handle_user(self, event):
         message = event.get("message", {})
@@ -198,8 +206,9 @@ class EventProcessor:
         if text:
             rendered = self._render_markdown(text)
             if rendered:
-                self.bridge.send_message("User: " + rendered, "D77757", bg="1A1210")
-                print(f"  User: {rendered[:]}...")
+                self.bridge.send_message(self.short_sid,
+                                         "User: " + rendered, "D77757", bg="1A1210")
+                print(f"  [{self.short_sid}] User: {rendered[:60]}...")
 
     def _handle_assistant(self, event):
         message = event.get("message", {})
@@ -215,20 +224,19 @@ class EventProcessor:
                     truncated = rendered[:MAX_DISPLAY_CHARS]
                     if len(rendered) > MAX_DISPLAY_CHARS:
                         truncated += "..."
-                    self.bridge.send_message(truncated, "FFFFFF")
-                    print(f"  Text: {truncated[:80]}...")
+                    self.bridge.send_message(self.short_sid, truncated, "FFFFFF")
+                    print(f"  [{self.short_sid}] Text: {truncated[:80]}...")
             elif block.get("type") == "tool_use":
                 name = block.get("name", "?")
-                # Skip tools that produce their own interactive UI on the device
                 if name in ("AskUserQuestion",):
                     continue
                 inp = block.get("input", {})
                 args = self._summarize_tool_input(name, inp)
                 color = self.TOOL_COLORS.get(name, self.DEFAULT_COLOR)
                 self.bridge.send_tool_activity(
-                    self.session_name or "", color, name, args, []
+                    self.short_sid, color, name, args, []
                 )
-                print(f"  Tool: {name}({args[:60]})")
+                print(f"  [{self.short_sid}] Tool: {name}({args[:60]})")
 
     def _handle_control_request(self, event):
         req = event.get("request", {})
@@ -238,39 +246,37 @@ class EventProcessor:
         if not rid:
             return
         inp = req.get("input", {})
-        questions = inp.get("questions", [])
-        if not questions:
+        raw_questions = inp.get("questions", [])
+        if not raw_questions:
+            return
+
+        # Build questions list for device
+        device_questions = []
+        for q in raw_questions:
+            q_text = q.get("question", "")
+            opts = [o.get("label", o.get("value", "")) for o in q.get("options", [])]
+            multi = q.get("multiSelect", False)
+            if opts:
+                device_questions.append({"q": q_text, "opts": opts, "multi": multi})
+
+        if not device_questions:
             return
 
         self.pending_ask = {
             "rid": rid,
-            "session_id": self._session_id,
-            "questions": questions,
-            "q_index": 0,
-            "answers": {},
+            "questions": raw_questions,  # original format for response
         }
-        self._send_current_question()
 
-    def _send_current_question(self):
-        ask = self.pending_ask
-        idx = ask["q_index"]
-        q = ask["questions"][idx]
-        q_text = q.get("question", "")
-        opts = [o.get("label", o.get("value", "")) for o in q.get("options", [])]
-        multi = q.get("multiSelect", False)
-        total = len(ask["questions"])
-        if not opts:
-            return
-        self.bridge.send_ask(ask["rid"], q_text, opts, multi, idx, total)
-        print(f"  Ask -> device: Q{idx+1}/{total} {q_text[:50]} ({len(opts)} opts)")
+        self.bridge.send_ask_multi(self.short_sid, rid, device_questions)
+        print(f"  [{self.short_sid}] Ask -> device: {len(device_questions)} questions")
 
     def _handle_control_response(self, event):
         resp = event.get("response", {})
         mode = resp.get("response", {}).get("mode")
         if mode:
             device_mode = self.MODE_MAP.get(mode, "none")
-            self.bridge.send_mode(device_mode)
-            print(f"  Mode changed (control): {mode} -> {device_mode}")
+            self.bridge.send_mode(self.short_sid, device_mode)
+            print(f"  [{self.short_sid}] Mode changed (control): {mode} -> {device_mode}")
 
     def _handle_result(self, event):
         subtype = event.get("subtype", "")
@@ -280,37 +286,26 @@ class EventProcessor:
             dur = event.get("duration_ms", 0)
             summary = f"${cost:.4f} | {turns} turns | {dur / 1000:.1f}s"
             self.bridge.send_tool_activity(
-                self.session_name or "", "4EC9B0", "Result", summary, []
+                self.short_sid, "4EC9B0", "Result", summary, []
             )
-            print(f"  Result: {summary}")
+            print(f"  [{self.short_sid}] Result: {summary}")
 
     @staticmethod
     def _render_markdown(text: str) -> str:
         """Convert markdown to plain text suitable for small screen display."""
         import re
-        # 1. 代码块 → [Code]
         text = re.sub(r'```[\s\S]*?```', '[Code]', text)
-        # 2. 表格（连续含 | 的行）→ [Table]
         text = re.sub(r'(\n?\|[^\n]+\|[ \t]*\n){2,}', '\n[Table]\n', text)
-        # 3. 图片
         text = re.sub(r'!\[([^\]]*)\]\([^)]+\)', '[Image]', text)
-        # 4. 链接 → 保留文本
         text = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', text)
-        # 5. 标题标记
         text = re.sub(r'^#{1,6}\s+', '', text, flags=re.MULTILINE)
-        # 6. 粗体/斜体
         text = re.sub(r'\*{1,3}(.+?)\*{1,3}', r'\1', text)
         text = re.sub(r'_{1,3}(.+?)_{1,3}', r'\1', text)
-        # 7. 行内代码
         text = re.sub(r'`([^`]+)`', r'\1', text)
-        # 8. 引用
         text = re.sub(r'^>\s?', '', text, flags=re.MULTILINE)
-        # 9. 水平线
         text = re.sub(r'^[-*_]{3,}\s*$', '', text, flags=re.MULTILINE)
-        # 10. 列表前缀
         text = re.sub(r'^[\s]*[-*+]\s+', '', text, flags=re.MULTILINE)
         text = re.sub(r'^[\s]*\d+\.\s+', '', text, flags=re.MULTILINE)
-        # 11. 压缩连续空行
         text = re.sub(r'\n{3,}', '\n', text)
         return text.strip()
 
@@ -333,82 +328,309 @@ class EventProcessor:
             return ""
 
 
-# ─── WebSocket Bridge ─────────────────────────────────────────
+# ─── Multi-Session Manager ────────────────────────────────────
 
 
-async def _serial_reader(bridge, processor, server_url):
-    """Read JSON lines from device serial, handle ask_answer responses."""
-    import requests as req_lib
+class MultiSessionManager:
+    """Manages concurrent WebSocket connections for multiple sessions."""
 
-    loop = asyncio.get_event_loop()
-    while True:
+    def __init__(self, bridge: BridgeServer, server_url: str):
+        self.bridge = bridge
+        self.server_url = server_url
+        self.processors = {}    # short_sid -> EventProcessor
+        self.ws_tasks = {}      # short_sid -> asyncio.Task
+        self._session_map = {}  # short_sid -> full session_id
+
+    async def run(self):
+        """Main loop: discover sessions, manage WS connections, read serial."""
+        await self._discover_and_connect()
+
+        reader_task = asyncio.create_task(self._serial_reader())
+        discovery_task = asyncio.create_task(self._discovery_loop())
+
         try:
-            line = await loop.run_in_executor(None, bridge.ser.readline)
+            # Also wait on all WS tasks
+            all_tasks = [reader_task, discovery_task] + list(self.ws_tasks.values())
+            await asyncio.gather(*all_tasks, return_exceptions=True)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            reader_task.cancel()
+            discovery_task.cancel()
+            for task in self.ws_tasks.values():
+                task.cancel()
+
+    async def _discover_and_connect(self):
+        """GET /api/sessions -> find active sessions -> connect to all."""
+        import requests
+
+        print(f"Discovering sessions from {self.server_url}...")
+        try:
+            resp = requests.get(f"{self.server_url}/api/sessions", timeout=5)
+            resp.raise_for_status()
         except Exception as e:
-            print(f"  Serial read error: {e}")
-            await asyncio.sleep(1)
-            continue
+            print(f"Failed to reach server: {e}")
+            return
 
-        if not line:
-            continue
+        sessions = resp.json()
+        active = [s for s in sessions if s.get("status") == "active"]
+        if not active:
+            print("No active sessions found.")
+            return
 
-        try:
-            msg = json.loads(line.decode("utf-8", errors="replace").strip())
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            continue
+        print(f"Found {len(active)} active session(s)")
 
-        if msg.get("type") == "ask_answer" and processor.pending_ask:
-            ask = processor.pending_ask
-            idx = ask["q_index"]
-            q = ask["questions"][idx]
+        for s in active:
+            sid = s["id"]
+            short_sid = sid[:8]
+            title = s.get("title", "Untitled")
+            self._add_session(sid, short_sid, title)
+
+        # Send session list to device
+        self._send_session_list()
+
+        # Fetch initial state for each session
+        for short_sid, proc in self.processors.items():
+            full_sid = self._session_map[short_sid]
+            try:
+                detail = requests.get(
+                    f"{self.server_url}/api/sessions/{full_sid}", timeout=5
+                ).json()
+                perm_mode = detail.get("permission_mode")
+                if perm_mode:
+                    device_mode = EventProcessor.MODE_MAP.get(perm_mode, "none")
+                    self.bridge.send_mode(short_sid, device_mode)
+                    print(f"  [{short_sid}] Mode: {perm_mode} -> {device_mode}")
+            except Exception as e:
+                print(f"  [{short_sid}] Failed to fetch detail: {e}")
+
+    def _add_session(self, full_sid, short_sid, title):
+        """Add a new session and start its WS connection."""
+        if short_sid in self.processors:
+            return  # Already connected
+
+        proc = EventProcessor(
+            self.bridge, full_sid, short_sid, self.server_url
+        )
+        proc.session_name = title
+        self.processors[short_sid] = proc
+        self._session_map[short_sid] = full_sid
+
+        task = asyncio.create_task(
+            self._session_ws_loop(proc, full_sid)
+        )
+        self.ws_tasks[short_sid] = task
+        print(f"  [{short_sid}] Connected: {title}")
+
+    def _remove_session(self, short_sid):
+        """Remove a session and cancel its WS task."""
+        if short_sid in self.ws_tasks:
+            self.ws_tasks[short_sid].cancel()
+            del self.ws_tasks[short_sid]
+        self.processors.pop(short_sid, None)
+        self._session_map.pop(short_sid, None)
+
+    def _send_session_list(self):
+        """Send current session list to device."""
+        session_list = []
+        for short_sid, proc in self.processors.items():
+            session_list.append({
+                "sid": short_sid,
+                "name": proc.session_name or short_sid,
+            })
+        self.bridge.send_sessions(session_list)
+
+    async def _session_ws_loop(self, processor, session_id):
+        """WS connection loop for a single session. Auto-reconnects."""
+        import websockets
+
+        ws_url = f"{self.server_url.replace('http', 'ws')}/api/ws/{session_id}"
+        retry_delay = 1
+
+        while True:
+            try:
+                async with websockets.connect(ws_url) as ws:
+                    print(f"  [{processor.short_sid}] WS connected")
+                    retry_delay = 1
+
+                    async for raw in ws:
+                        try:
+                            msg = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+
+                        msg_type = msg.get("type")
+
+                        if msg_type == "connection_status":
+                            print(f"  [{processor.short_sid}] CLI connected: "
+                                  f"{msg.get('cli_connected')}")
+                            continue
+
+                        if msg_type == "history":
+                            for ev in msg.get("events", []):
+                                if ev.get("type") == "system" and ev.get("subtype") == "init":
+                                    processor.process_event(ev)
+                            continue
+
+                        if "events" in msg:
+                            for ev in msg["events"]:
+                                processor.process_event(ev)
+
+            except asyncio.CancelledError:
+                return
+            except (ConnectionRefusedError, OSError) as e:
+                print(f"  [{processor.short_sid}] WS failed: {e}. "
+                      f"Retry in {retry_delay}s...")
+                await asyncio.sleep(retry_delay)
+                retry_delay = min(retry_delay * 2, 30)
+            except Exception as e:
+                print(f"  [{processor.short_sid}] WS disconnected: {e}. "
+                      f"Retry in {retry_delay}s...")
+                await asyncio.sleep(retry_delay)
+                retry_delay = min(retry_delay * 2, 30)
+
+    async def _serial_reader(self):
+        """Read JSON lines from device serial, route by sid."""
+        import requests as req_lib
+
+        loop = asyncio.get_event_loop()
+        while True:
+            try:
+                line = await loop.run_in_executor(None, self.bridge.ser.readline)
+            except Exception as e:
+                print(f"  Serial read error: {e}")
+                await asyncio.sleep(1)
+                continue
+
+            if not line:
+                continue
+
+            try:
+                msg = json.loads(line.decode("utf-8", errors="replace").strip())
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+
+            msg_type = msg.get("type")
+
+            if msg_type == "ask_answer":
+                await self._handle_ask_answer(msg, req_lib, loop)
+            elif msg_type == "session_switch":
+                sid = msg.get("sid", "")
+                print(f"  Device switched to session {sid}")
+            else:
+                print(f"  Device: {msg}")
+
+    async def _handle_ask_answer(self, msg, req_lib, loop):
+        """Process multi-question ask answer from device."""
+        sid = msg.get("sid", "")
+        proc = self.processors.get(sid)
+        if not proc or not proc.pending_ask:
+            print(f"  Ask answer for unknown/no-pending session: {sid}")
+            return
+
+        ask = proc.pending_ask
+        proc.pending_ask = None
+
+        # Build answers dict from per-question selections
+        answers = {}
+        device_answers = msg.get("answers", [])
+        for i, q in enumerate(ask["questions"]):
             q_text = q.get("question", "")
             opts = [o.get("label", o.get("value", "")) for o in q.get("options", [])]
-            sel_indices = msg.get("sel", [])
-            selected_labels = [opts[i] for i in sel_indices if 0 <= i < len(opts)]
-            answer_str = ", ".join(selected_labels) if selected_labels else ""
-            ask["answers"][q_text] = answer_str
-
-            if idx + 1 < len(ask["questions"]):
-                # More questions to go — send next one
-                ask["q_index"] = idx + 1
-                processor._send_current_question()
+            if i < len(device_answers):
+                sel_indices = device_answers[i].get("sel", [])
+                selected_labels = [opts[j] for j in sel_indices if 0 <= j < len(opts)]
+                answers[q_text] = ", ".join(selected_labels) if selected_labels else ""
             else:
-                # All questions answered — POST to remote-control-server
-                processor.pending_ask = None
-                payload = {
-                    "request_id": ask["rid"],
-                    "approved": True,
-                    "behavior": "allow",
-                    "updatedInput": {
-                        "questions": ask["questions"],
-                        "answers": ask["answers"],
-                    },
-                }
-                sid = ask["session_id"]
-                url = f"{server_url}/api/sessions/{sid}/permission"
-                try:
-                    resp = await loop.run_in_executor(
-                        None,
-                        lambda: req_lib.post(url, json=payload, timeout=10),
-                    )
-                    print(f"  Ask answer posted: {resp.status_code} -> {ask['answers']}")
-                except Exception as e:
-                    print(f"  Ask answer POST failed: {e}")
-        else:
-            # Forward other device messages (key/rotary events) — just log
-            print(f"  Device: {msg}")
+                answers[q_text] = ""
+
+        payload = {
+            "request_id": ask["rid"],
+            "approved": True,
+            "behavior": "allow",
+            "updatedInput": {
+                "questions": ask["questions"],
+                "answers": answers,
+            },
+        }
+
+        full_sid = self._session_map.get(sid, proc.session_id)
+        url = f"{self.server_url}/api/sessions/{full_sid}/permission"
+        try:
+            resp = await loop.run_in_executor(
+                None,
+                lambda: req_lib.post(url, json=payload, timeout=10),
+            )
+            print(f"  [{sid}] Ask answer posted: {resp.status_code} -> {answers}")
+        except Exception as e:
+            print(f"  [{sid}] Ask answer POST failed: {e}")
+
+    async def _discovery_loop(self):
+        """Periodically poll for new/removed sessions."""
+        import requests as req_lib
+
+        loop = asyncio.get_event_loop()
+        while True:
+            await asyncio.sleep(SESSION_POLL_INTERVAL)
+            try:
+                resp = await loop.run_in_executor(
+                    None,
+                    lambda: req_lib.get(
+                        f"{self.server_url}/api/sessions", timeout=5
+                    ),
+                )
+                sessions = resp.json()
+                active = [s for s in sessions if s.get("status") == "active"]
+
+                active_short_sids = set()
+                for s in active:
+                    sid = s["id"]
+                    short_sid = sid[:8]
+                    active_short_sids.add(short_sid)
+                    title = s.get("title", "Untitled")
+                    if short_sid not in self.processors:
+                        print(f"  New session discovered: {title} ({short_sid})")
+                        self._add_session(sid, short_sid, title)
+
+                # Check for removed sessions
+                current = set(self.processors.keys())
+                removed = current - active_short_sids
+                for sid in removed:
+                    name = self.processors[sid].session_name or sid
+                    print(f"  Session removed: {name} ({sid})")
+                    self._remove_session(sid)
+
+                if removed or (active_short_sids - current):
+                    self._send_session_list()
+
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                print(f"  Session discovery error: {e}")
+
+
+# ─── Single-session WebSocket Bridge (legacy/--session mode) ──
 
 
 async def run_ws_bridge(bridge, server_url, session_id):
-    """Connect to remote-control-server WS, forward events to device. Auto-reconnect."""
+    """Connect to a single session WS. Used with --session flag."""
     import websockets
 
-    processor = EventProcessor(bridge, session_id=session_id, server_url=server_url)
+    short_sid = session_id[:8]
+    processor = EventProcessor(bridge, session_id, short_sid, server_url)
     ws_url = f"{server_url.replace('http', 'ws')}/api/ws/{session_id}"
     retry_delay = 1
 
-    # Start serial reader as a background task
-    serial_task = asyncio.create_task(_serial_reader(bridge, processor, server_url))
+    # Send session list with single session
+    bridge.send_sessions([{"sid": short_sid, "name": "Session"}])
+
+    mgr = MultiSessionManager.__new__(MultiSessionManager)
+    mgr.bridge = bridge
+    mgr.server_url = server_url
+    mgr.processors = {short_sid: processor}
+    mgr._session_map = {short_sid: session_id}
+
+    serial_task = asyncio.create_task(mgr._serial_reader())
 
     try:
         while True:
@@ -435,7 +657,6 @@ async def run_ws_bridge(bridge, server_url, session_id):
                                     processor.process_event(ev)
                             continue
 
-                        # Real-time event batch: {"events": [...]}
                         if "events" in msg:
                             for ev in msg["events"]:
                                 processor.process_event(ev)
@@ -447,7 +668,6 @@ async def run_ws_bridge(bridge, server_url, session_id):
             except KeyboardInterrupt:
                 break
             except Exception as e:
-                # websockets.ConnectionClosed and other unexpected errors
                 print(f"  WS disconnected: {e}. Reconnecting in {retry_delay}s...")
                 await asyncio.sleep(retry_delay)
                 retry_delay = min(retry_delay * 2, 30)
@@ -459,49 +679,7 @@ async def run_ws_bridge(bridge, server_url, session_id):
             pass
 
 
-# ─── Auto-discover Session ────────────────────────────────────
-
-
-def auto_discover_and_connect(bridge, server_url):
-    """GET /api/sessions -> find latest active session -> connect."""
-    import requests
-
-    print(f"Discovering sessions from {server_url}...")
-    try:
-        resp = requests.get(f"{server_url}/api/sessions", timeout=5)
-        resp.raise_for_status()
-    except Exception as e:
-        print(f"Failed to reach server: {e}")
-        print("Use --session <id> to specify a session manually.")
-        return
-
-    sessions = resp.json()
-    active = [s for s in sessions if s.get("status") == "active"]
-    if not active:
-        print("No active sessions found. Use --session <id> to specify.")
-        return
-
-    latest = max(active, key=lambda s: s.get("created_at", 0))
-    sid = latest["id"]
-    title = latest.get("title", "Untitled")
-    print(f"Auto-connecting to: {title} ({sid[:8]}...)")
-    bridge.send_session(title)
-
-    # Fetch session detail to get permission_mode
-    try:
-        detail = requests.get(f"{server_url}/api/sessions/{sid}", timeout=5).json()
-        perm_mode = detail.get("permission_mode")
-        if perm_mode:
-            device_mode = EventProcessor.MODE_MAP.get(perm_mode, "none")
-            bridge.send_mode(device_mode)
-            print(f"  Mode: {perm_mode} -> {device_mode}")
-    except Exception as e:
-        print(f"  Failed to fetch session detail: {e}")
-
-    asyncio.run(run_ws_bridge(bridge, server_url, sid))
-
-
-# ─── Demo CLI (preserved) ─────────────────────────────────────
+# ─── Demo CLI ─────────────────────────────────────────────────
 
 
 def demo_cli(bridge):
@@ -514,6 +692,12 @@ def demo_cli(bridge):
     print("  m  — set Claude Code mode")
     print("  q  — quit\n")
 
+    # Send a demo session list
+    bridge.send_sessions([
+        {"sid": "demo0001", "name": "demo-project"},
+        {"sid": "demo0002", "name": "other-project"},
+    ])
+
     demo_tools = [
         ("Read", "main/ui.c", "4EC9B0", ["Read 287 lines"]),
         ("Edit", "main/ui.c", "4EC9B0", ["+12 -3 lines"]),
@@ -522,6 +706,7 @@ def demo_cli(bridge):
         ("Bash", "npm test", "F44747", ["2 tests failed"]),
     ]
     tool_idx = 0
+    active_sid = "demo0001"
 
     while True:
         try:
@@ -534,8 +719,8 @@ def demo_cli(bridge):
             break
         elif cmd == "t":
             name, args, color, results = demo_tools[tool_idx % len(demo_tools)]
-            bridge.send_tool_activity("vibekeyboard — demo", color, name, args, results)
-            print(f"  Sent: {name}({args})")
+            bridge.send_tool_activity(active_sid, color, name, args, results)
+            print(f"  Sent: {name}({args}) to {active_sid}")
             tool_idx += 1
         elif cmd == "s":
             try:
@@ -544,7 +729,7 @@ def demo_cli(bridge):
                 print()
                 continue
             if name:
-                bridge.send_tool_activity(name, "4EC9B0", "Session", "update", [f"Switched to {name}"])
+                bridge.send_message(active_sid, f"Session: {name}", "4EC9B0")
                 print(f"  Session set to: {name}")
         elif cmd == "l":
             try:
@@ -564,7 +749,7 @@ def demo_cli(bridge):
                 print()
                 continue
             if mode in ("plan", "bypass", "accept", "none"):
-                bridge.send_mode(mode)
+                bridge.send_mode(active_sid, mode)
                 print(f"  Mode set to: {mode}")
             else:
                 print("  Invalid mode. Use plan/bypass/accept/none")
@@ -581,7 +766,7 @@ def main():
     parser.add_argument("--baud", "-b", type=int, default=115200, help="Baud rate")
     parser.add_argument("--server", "-s", default="http://localhost:3000",
                         help="Remote control server URL")
-    parser.add_argument("--session", help="Session ID to connect to")
+    parser.add_argument("--session", help="Session ID (single-session mode)")
     parser.add_argument("--demo", action="store_true", help="Run interactive demo CLI")
     args = parser.parse_args()
 
@@ -594,7 +779,9 @@ def main():
         elif args.session:
             asyncio.run(run_ws_bridge(bridge, args.server, args.session))
         else:
-            auto_discover_and_connect(bridge, args.server)
+            # Multi-session auto-discovery mode
+            mgr = MultiSessionManager(bridge, args.server)
+            asyncio.run(mgr.run())
     finally:
         bridge.disconnect()
 

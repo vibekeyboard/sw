@@ -59,6 +59,16 @@ static void key_usb_callback(const key_event_t *event)
     }
 }
 
+/* ── Helper: extract optional "sid" string from JSON ── */
+static const char *get_sid(cJSON *root)
+{
+    cJSON *j = cJSON_GetObjectItem(root, "sid");
+    if (cJSON_IsString(j) && j->valuestring[0]) {
+        return j->valuestring;
+    }
+    return NULL;
+}
+
 static void handle_cmd_led(cJSON *root)
 {
     int id = -1, r = 0, g = 0, b = 0;
@@ -85,7 +95,7 @@ static void handle_cmd_led(cJSON *root)
 
 static void handle_cmd_tool(cJSON *root)
 {
-    cJSON *j_sid   = cJSON_GetObjectItem(root, "sid");
+    const char *sid = get_sid(root);
     cJSON *j_color = cJSON_GetObjectItem(root, "color");
     cJSON *j_name  = cJSON_GetObjectItem(root, "name");
     cJSON *j_args  = cJSON_GetObjectItem(root, "args");
@@ -94,11 +104,6 @@ static void handle_cmd_tool(cJSON *root)
     if (!cJSON_IsString(j_name)) {
         ESP_LOGW(TAG, "tool cmd missing 'name'");
         return;
-    }
-
-    /* Update session if provided */
-    if (cJSON_IsString(j_sid) && j_sid->valuestring[0]) {
-        ui_set_session(j_sid->valuestring);
     }
 
     /* Parse color: "4EC9B0" → 0x4EC9B0 */
@@ -122,13 +127,14 @@ static void handle_cmd_tool(cJSON *root)
         }
     }
 
-    ESP_LOGI(TAG, "Tool cmd: %s(%s) color=0x%06lX results=%d",
-             name, args, (unsigned long)color, result_count);
-    ui_add_tool_activity(name, args, color, results, result_count);
+    ESP_LOGI(TAG, "Tool cmd: sid=%s %s(%s) color=0x%06lX results=%d",
+             sid ? sid : "-", name, args, (unsigned long)color, result_count);
+    ui_add_tool_activity(sid, name, args, color, results, result_count);
 }
 
 static void handle_cmd_msg(cJSON *root)
 {
+    const char *sid = get_sid(root);
     cJSON *j_text  = cJSON_GetObjectItem(root, "text");
     cJSON *j_color = cJSON_GetObjectItem(root, "color");
     cJSON *j_bg    = cJSON_GetObjectItem(root, "bg");
@@ -148,60 +154,108 @@ static void handle_cmd_msg(cJSON *root)
         bg_color = (uint32_t)strtoul(j_bg->valuestring, NULL, 16);
     }
 
-    ESP_LOGI(TAG, "Msg cmd: color=0x%06lX bg=0x%06lX text=%.40s",
-             (unsigned long)color, (unsigned long)bg_color, j_text->valuestring);
-    ui_add_message(j_text->valuestring, color, bg_color);
+    ESP_LOGI(TAG, "Msg cmd: sid=%s color=0x%06lX text=%.40s",
+             sid ? sid : "-", (unsigned long)color, j_text->valuestring);
+    ui_add_message(sid, j_text->valuestring, color, bg_color);
 }
 
 static void handle_cmd_ask(cJSON *root)
 {
-    cJSON *j_rid   = cJSON_GetObjectItem(root, "rid");
-    cJSON *j_q     = cJSON_GetObjectItem(root, "q");
-    cJSON *j_opts  = cJSON_GetObjectItem(root, "opts");
-    cJSON *j_multi = cJSON_GetObjectItem(root, "multi");
+    const char *sid   = get_sid(root);
+    cJSON *j_rid      = cJSON_GetObjectItem(root, "rid");
+    cJSON *j_questions = cJSON_GetObjectItem(root, "questions");
 
-    if (!cJSON_IsString(j_rid) || !cJSON_IsString(j_q) || !cJSON_IsArray(j_opts)) {
-        ESP_LOGW(TAG, "ask cmd missing required fields");
+    /* New multi-question format: {"cmd":"ask","sid":"...","rid":"...","questions":[...]} */
+    if (cJSON_IsString(j_rid) && cJSON_IsArray(j_questions)) {
+        int q_count = cJSON_GetArraySize(j_questions);
+        if (q_count <= 0 || q_count > MAX_ASK_QUESTIONS) {
+            ESP_LOGW(TAG, "ask: invalid question count %d", q_count);
+            return;
+        }
+
+        ui_ask_question_t questions[MAX_ASK_QUESTIONS];
+
+        int qi = 0;
+        cJSON *jq;
+        cJSON_ArrayForEach(jq, j_questions) {
+            if (qi >= MAX_ASK_QUESTIONS) break;
+
+            cJSON *jqt = cJSON_GetObjectItem(jq, "q");
+            cJSON *jopts = cJSON_GetObjectItem(jq, "opts");
+            cJSON *jmulti = cJSON_GetObjectItem(jq, "multi");
+
+            questions[qi].question = cJSON_IsString(jqt) ? jqt->valuestring : "";
+            questions[qi].multi_select = cJSON_IsTrue(jmulti);
+            questions[qi].opt_count = 0;
+
+            if (cJSON_IsArray(jopts)) {
+                cJSON *opt_item;
+                cJSON_ArrayForEach(opt_item, jopts) {
+                    if (cJSON_IsString(opt_item) && questions[qi].opt_count < MAX_ASK_OPTIONS) {
+                        questions[qi].options[questions[qi].opt_count] = opt_item->valuestring;
+                        questions[qi].opt_count++;
+                    }
+                }
+            }
+            qi++;
+        }
+
+        ESP_LOGI(TAG, "Ask cmd (multi): sid=%s rid=%s q_count=%d",
+                 sid ? sid : "-", j_rid->valuestring, qi);
+        ui_show_ask_questions(sid, j_rid->valuestring, questions, qi);
         return;
     }
 
-    const char *opts[8];
-    int opt_count = 0;
-    cJSON *item;
-    cJSON_ArrayForEach(item, j_opts) {
-        if (cJSON_IsString(item) && opt_count < 8) {
-            opts[opt_count++] = item->valuestring;
-        }
-    }
-
-    bool multi = cJSON_IsTrue(j_multi);
-
-    cJSON *j_qidx  = cJSON_GetObjectItem(root, "qidx");
-    cJSON *j_qtotal = cJSON_GetObjectItem(root, "qtotal");
-    int qidx = cJSON_IsNumber(j_qidx) ? j_qidx->valueint : 0;
-    int qtotal = cJSON_IsNumber(j_qtotal) ? j_qtotal->valueint : 1;
-
-    ESP_LOGI(TAG, "Ask cmd: rid=%s q=%.40s opts=%d multi=%d qidx=%d qtotal=%d",
-             j_rid->valuestring, j_q->valuestring, opt_count, multi, qidx, qtotal);
-    ui_show_ask(j_rid->valuestring, j_q->valuestring, opts, opt_count, multi, qidx, qtotal);
+    ESP_LOGW(TAG, "ask cmd: unrecognized format");
 }
 
 static void handle_cmd_mode(cJSON *root)
 {
+    const char *sid = get_sid(root);
     cJSON *j_mode = cJSON_GetObjectItem(root, "mode");
     if (cJSON_IsString(j_mode)) {
-        ESP_LOGI(TAG, "Mode cmd: %s", j_mode->valuestring);
-        ui_set_mode(j_mode->valuestring);
+        ESP_LOGI(TAG, "Mode cmd: sid=%s mode=%s", sid ? sid : "-", j_mode->valuestring);
+        ui_set_mode(sid, j_mode->valuestring);
     }
 }
 
 static void handle_cmd_session(cJSON *root)
 {
+    /* Legacy single-session command */
     cJSON *j_name = cJSON_GetObjectItem(root, "name");
     if (cJSON_IsString(j_name) && j_name->valuestring[0]) {
-        ESP_LOGI(TAG, "Session cmd: %s", j_name->valuestring);
+        ESP_LOGI(TAG, "Session cmd (legacy): %s", j_name->valuestring);
         ui_set_session(j_name->valuestring);
     }
+}
+
+static void handle_cmd_sessions(cJSON *root)
+{
+    cJSON *j_list = cJSON_GetObjectItem(root, "list");
+    if (!cJSON_IsArray(j_list)) {
+        ESP_LOGW(TAG, "sessions cmd missing 'list' array");
+        return;
+    }
+
+    int count = cJSON_GetArraySize(j_list);
+    if (count <= 0) return;
+    if (count > 8) count = 8;
+
+    const char *sids[8];
+    const char *names[8];
+    int i = 0;
+    cJSON *item;
+    cJSON_ArrayForEach(item, j_list) {
+        if (i >= count) break;
+        cJSON *js = cJSON_GetObjectItem(item, "sid");
+        cJSON *jn = cJSON_GetObjectItem(item, "name");
+        sids[i]  = cJSON_IsString(js) ? js->valuestring : "";
+        names[i] = cJSON_IsString(jn) ? jn->valuestring : "";
+        i++;
+    }
+
+    ESP_LOGI(TAG, "Sessions cmd: %d sessions", i);
+    ui_sync_sessions(sids, names, i);
 }
 
 static void handle_rx_data(const char *line)
@@ -224,6 +278,8 @@ static void handle_rx_data(const char *line)
             handle_cmd_mode(root);
         } else if (strcmp(cmd->valuestring, "session") == 0) {
             handle_cmd_session(root);
+        } else if (strcmp(cmd->valuestring, "sessions") == 0) {
+            handle_cmd_sessions(root);
         } else if (strcmp(cmd->valuestring, "ask") == 0) {
             handle_cmd_ask(root);
         } else {
@@ -328,21 +384,51 @@ esp_err_t usb_serial_send(const char *data, size_t len)
     return tinyusb_cdcacm_write_flush(TINYUSB_CDC_ACM_0, pdMS_TO_TICKS(100));
 }
 
-void usb_serial_send_ask_answer(const char *rid, const int *sel, int sel_count)
+void usb_serial_send_ask_answers(const char *sid, const char *rid,
+                                 const usb_ask_answer_t *answers, int q_count)
 {
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "type", "ask_answer");
+    if (sid && sid[0]) {
+        cJSON_AddStringToObject(root, "sid", sid);
+    }
     cJSON_AddStringToObject(root, "rid", rid);
 
-    cJSON *arr = cJSON_AddArrayToObject(root, "sel");
-    for (int i = 0; i < sel_count; i++) {
-        cJSON_AddItemToArray(arr, cJSON_CreateNumber(sel[i]));
+    cJSON *arr = cJSON_AddArrayToObject(root, "answers");
+    for (int q = 0; q < q_count; q++) {
+        cJSON *entry = cJSON_CreateObject();
+        cJSON *sel = cJSON_AddArrayToObject(entry, "sel");
+        for (int i = 0; i < answers[q].count; i++) {
+            cJSON_AddItemToArray(sel, cJSON_CreateNumber(answers[q].sel[i]));
+        }
+        cJSON_AddItemToArray(arr, entry);
     }
 
     char *json_str = cJSON_PrintUnformatted(root);
     if (json_str) {
         size_t len = strlen(json_str);
-        /* Append newline */
+        char *buf = malloc(len + 2);
+        if (buf) {
+            memcpy(buf, json_str, len);
+            buf[len] = '\n';
+            buf[len + 1] = '\0';
+            usb_serial_send(buf, len + 1);
+            free(buf);
+        }
+        cJSON_free(json_str);
+    }
+    cJSON_Delete(root);
+}
+
+void usb_serial_send_session_switch(const char *sid)
+{
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "type", "session_switch");
+    cJSON_AddStringToObject(root, "sid", sid ? sid : "");
+
+    char *json_str = cJSON_PrintUnformatted(root);
+    if (json_str) {
+        size_t len = strlen(json_str);
         char *buf = malloc(len + 2);
         if (buf) {
             memcpy(buf, json_str, len);
