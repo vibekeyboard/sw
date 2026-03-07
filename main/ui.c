@@ -203,7 +203,7 @@ esp_err_t ui_init(void)
     lv_obj_set_style_pad_right(s_content, 4, 0);
     lv_obj_set_style_pad_ver(s_content, 4, 0);
     lv_obj_set_style_pad_gap(s_content, 2, 0);
-    lv_obj_add_flag(s_content, LV_OBJ_FLAG_SCROLL_MOMENTUM);
+    lv_obj_remove_flag(s_content, LV_OBJ_FLAG_SCROLL_MOMENTUM);
 
     /* ── Separator: content ↔ footer ── */
     lv_obj_t *sep2 = lv_obj_create(scr);
@@ -346,7 +346,7 @@ void ui_add_message(const char *text, uint32_t color_hex, uint32_t bg_color_hex)
         lv_obj_set_style_text_color(label, hex_to_color(color_hex), 0);
         lv_obj_set_style_text_font(label, &s_font_14, 0);
 
-        lv_obj_scroll_to_y(s_content, LV_COORD_MAX, LV_ANIM_ON);
+        lv_obj_scroll_to_y(s_content, LV_COORD_MAX, LV_ANIM_OFF);
 
         lvgl_port_unlock();
     }
@@ -415,7 +415,7 @@ void ui_add_tool_activity(const char *toolname, const char *args,
             lv_obj_set_style_text_color(result, hex_to_color(COLOR_DIM), 0);
         }
 
-        lv_obj_scroll_to_y(s_content, LV_COORD_MAX, LV_ANIM_ON);
+        lv_obj_scroll_to_y(s_content, LV_COORD_MAX, LV_ANIM_OFF);
         lvgl_port_unlock();
     }
 }
@@ -572,7 +572,7 @@ static void ui_ask_submit(void)
         lv_obj_set_style_text_color(label, hex_to_color(COLOR_SUCCESS), 0);
         lv_obj_set_style_text_font(label, &s_font_12, 0);
 
-        lv_obj_scroll_to_y(s_content, LV_COORD_MAX, LV_ANIM_ON);
+        lv_obj_scroll_to_y(s_content, LV_COORD_MAX, LV_ANIM_OFF);
         lvgl_port_unlock();
     }
 

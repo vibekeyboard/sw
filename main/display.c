@@ -30,8 +30,8 @@ static const char *TAG = "display";
 #define PIN_WR  16
 #define PIN_BL  14
 
-/* Partial refresh buffer: 20 lines to save SRAM on ESP32-S2 */
-#define LVGL_BUF_LINES 20
+/* Partial refresh buffer: 40 lines + double buffer for smooth rendering */
+#define LVGL_BUF_LINES 40
 
 esp_err_t display_init(void)
 {
@@ -57,7 +57,7 @@ esp_err_t display_init(void)
     esp_lcd_panel_io_handle_t io_handle = NULL;
     esp_lcd_panel_io_i80_config_t io_config = {
         .cs_gpio_num = GPIO_NUM_NC, /* /CS tied low on PCB */
-        .pclk_hz = 8 * 1000 * 1000,
+        .pclk_hz = 16 * 1000 * 1000,
         .trans_queue_depth = 10,
         .dc_levels = {
             .dc_idle_level = 0,
@@ -105,7 +105,7 @@ esp_err_t display_init(void)
         .io_handle = io_handle,
         .panel_handle = panel_handle,
         .buffer_size = LCD_H_RES * LVGL_BUF_LINES,
-        .double_buffer = false, /* single buffer to save SRAM */
+        .double_buffer = true,
         .hres = LCD_H_RES,
         .vres = LCD_V_RES,
         .monochrome = false,
