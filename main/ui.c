@@ -49,7 +49,7 @@ typedef enum {
 
 /* ── Session data structures ── */
 #define MAX_SESSIONS     8
-#define MSGS_PER_SESSION 15
+#define MSGS_PER_SESSION 10
 #define MAX_LVGL_MSGS    30
 
 #define MSG_TEXT 0
@@ -59,7 +59,7 @@ typedef struct {
     uint32_t color;
     uint32_t bg_color;
     uint8_t  type;       /* MSG_TEXT or MSG_TOOL */
-    char     text[159];
+    char     text[120];
 } stored_msg_t;
 
 typedef struct {

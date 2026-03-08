@@ -35,8 +35,9 @@ static void heartbeat_timer_cb(TimerHandle_t timer)
     bool connected = tud_cdc_n_connected(0);
     uint32_t avail = tud_cdc_n_available(0);
 
-    ESP_LOGI(TAG, "HB: mounted=%d ready=%d connected=%d avail=%lu cdc_conn=%d",
-             mounted, ready, connected, (unsigned long)avail, s_cdc_connected);
+    ESP_LOGI(TAG, "HB: mounted=%d ready=%d connected=%d avail=%lu cdc_conn=%d heap=%lu",
+             mounted, ready, connected, (unsigned long)avail, s_cdc_connected,
+             (unsigned long)esp_get_free_heap_size());
 
     /* Fallback: if FIFO has data but callback missed, read directly */
     if (avail > 0) {
