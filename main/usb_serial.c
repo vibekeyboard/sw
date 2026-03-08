@@ -571,3 +571,27 @@ void usb_serial_send_session_switch(const char *sid)
     }
     cJSON_Delete(root);
 }
+
+void usb_serial_send_mode_change(const char *sid, const char *mode)
+{
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return;
+    cJSON_AddStringToObject(root, "type", "mode_change");
+    cJSON_AddStringToObject(root, "sid", sid ? sid : "");
+    cJSON_AddStringToObject(root, "mode", mode ? mode : "default");
+
+    char *json_str = cJSON_PrintUnformatted(root);
+    if (json_str) {
+        size_t len = strlen(json_str);
+        char *buf = malloc(len + 2);
+        if (buf) {
+            memcpy(buf, json_str, len);
+            buf[len] = '\n';
+            buf[len + 1] = '\0';
+            usb_serial_send(buf, len + 1);
+            free(buf);
+        }
+        cJSON_free(json_str);
+    }
+    cJSON_Delete(root);
+}

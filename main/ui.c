@@ -730,6 +730,9 @@ void ui_add_tool_activity(const char *sid, const char *toolname, const char *arg
     }
 }
 
+/* Guard flag: set when Key0 locally changes mode, cleared on feedback */
+static bool s_local_mode_change = false;
+
 void ui_set_mode(const char *sid, const char *mode_name)
 {
     if (!mode_name) return;
@@ -742,6 +745,14 @@ void ui_set_mode(const char *sid, const char *mode_name)
     else if (strcmp(mode_name, "bypass") == 0)  mode = CC_MODE_BYPASS;
     else if (strcmp(mode_name, "accept") == 0)  mode = CC_MODE_ACCEPT;
     else                                        mode = CC_MODE_NONE;
+
+    /* If this is feedback from our own Key0 press, ignore if mode matches */
+    if (s_local_mode_change && idx == s_current_session_idx &&
+        s_sessions[idx].mode == mode) {
+        s_local_mode_change = false;
+        return;
+    }
+    s_local_mode_change = false;
 
     s_sessions[idx].mode = mode;
 
@@ -786,17 +797,23 @@ void ui_on_key_event(const key_event_t *event)
     if (event->type != KEY_EVENT_PRESS) return;
 
     switch (event->id) {
-    case 0:
-        /* Key0: cycle current session's mode */
+    case 0: {
+        /* Key0: cycle current session's mode and notify bridge */
+        static const char *mode_strings[CC_MODE_COUNT] = {
+            "plan", "bypass", "accept", "default",
+        };
         if (s_current_session_idx >= 0) {
             session_slot_t *s = &s_sessions[s_current_session_idx];
             s->mode = (s->mode + 1) % CC_MODE_COUNT;
+            s_local_mode_change = true;
+            usb_serial_send_mode_change(s->sid, mode_strings[s->mode]);
             if (lvgl_port_lock(0)) {
                 ui_update_mode_display();
                 lvgl_port_unlock();
             }
         }
         return;
+    }
 
     case ROTARY_LEFT:
         ui_switch_session(-1);

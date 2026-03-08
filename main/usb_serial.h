@@ -39,3 +39,9 @@ void usb_serial_send_perm_answer(const char *sid, const char *rid, bool approved
  * Notify bridge of device-side session switch.
  */
 void usb_serial_send_session_switch(const char *sid);
+
+/**
+ * Notify bridge of device-side permission mode change.
+ * mode: "plan", "bypass", "accept", or "default"
+ */
+void usb_serial_send_mode_change(const char *sid, const char *mode);

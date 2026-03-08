@@ -612,6 +612,8 @@ class MultiSessionManager:
                 await self._handle_ask_answer(msg, req_lib, loop)
             elif msg_type == "perm_answer":
                 await self._handle_perm_answer(msg, req_lib, loop)
+            elif msg_type == "mode_change":
+                await self._handle_mode_change(msg, req_lib, loop)
             elif msg_type == "session_switch":
                 sid = msg.get("sid", "")
                 print(f"  Device switched to session {sid}")
@@ -662,6 +664,40 @@ class MultiSessionManager:
             print(f"  [{sid}] Ask answer posted: {resp.status_code} -> {answers}")
         except Exception as e:
             print(f"  [{sid}] Ask answer POST failed: {e}")
+
+    DEVICE_TO_REMOTE_MODE = {
+        "plan": "plan",
+        "bypass": "bypassPermissions",
+        "accept": "acceptEdits",
+        "default": "default",
+    }
+
+    async def _handle_mode_change(self, msg, req_lib, loop):
+        """Process mode change from device Key0 press."""
+        sid = msg.get("sid", "")
+        device_mode = msg.get("mode", "default")
+        remote_mode = self.DEVICE_TO_REMOTE_MODE.get(device_mode, "default")
+
+        full_sid = self._session_map.get(sid)
+        if not full_sid:
+            print(f"  Mode change for unknown session: {sid}")
+            return
+
+        url = f"{self.server_url}/api/sessions/{full_sid}/control"
+        payload = {
+            "subtype": "set_permission_mode",
+            "mode": remote_mode,
+        }
+
+        try:
+            resp = await loop.run_in_executor(
+                None,
+                lambda: req_lib.post(url, json=payload, timeout=10),
+            )
+            print(f"  [{sid}] Mode change posted: {resp.status_code} -> "
+                  f"{device_mode} ({remote_mode})")
+        except Exception as e:
+            print(f"  [{sid}] Mode change POST failed: {e}")
 
     async def _handle_perm_answer(self, msg, req_lib, loop):
         """Process permission answer from device."""
