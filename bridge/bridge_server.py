@@ -113,6 +113,16 @@ class BridgeServer:
             "questions": questions,
         })
 
+    def send_permission(self, sid, rid, tool_name, tool_summary):
+        """Send permission request to device."""
+        self._send_json({
+            "cmd": "perm",
+            "sid": sid,
+            "rid": rid,
+            "tool": tool_name,
+            "args": tool_summary,
+        })
+
     def _send_json(self, obj):
         line = json.dumps(obj, ensure_ascii=False) + "\n"
         try:
@@ -222,6 +232,7 @@ class EventProcessor:
         self.server_url = server_url
         self.session_name = None
         self.pending_ask = None
+        self.pending_perm = None
 
     def process_event(self, event: dict):
         etype = event.get("type")
@@ -306,39 +317,54 @@ class EventProcessor:
 
     def _handle_control_request(self, event):
         req = event.get("request", {})
-        if req.get("subtype") != "can_use_tool" or req.get("tool_name") != "AskUserQuestion":
+        if req.get("subtype") != "can_use_tool":
             return
         rid = event.get("request_id") or req.get("request_id")
         if not rid:
             return
+
+        tool_name = req.get("tool_name", "")
+
+        # AskUserQuestion: existing multi-question flow
+        if tool_name == "AskUserQuestion":
+            inp = req.get("input", {})
+            raw_questions = inp.get("questions", [])
+            if not raw_questions:
+                return
+
+            device_questions = []
+            for q in raw_questions:
+                q_text = q.get("question", "")
+                opts = [o.get("label", o.get("value", "")) for o in q.get("options", [])]
+                descs = [o.get("description", "") for o in q.get("options", [])]
+                multi = q.get("multiSelect", False)
+                if opts:
+                    msg = {"q": q_text, "opts": opts, "multi": multi}
+                    if any(descs):
+                        msg["descs"] = descs
+                    device_questions.append(msg)
+
+            if not device_questions:
+                return
+
+            self.pending_ask = {
+                "rid": rid,
+                "questions": raw_questions,
+            }
+
+            self.bridge.send_ask_multi(self.short_sid, rid, device_questions)
+            print(f"  [{self.short_sid}] Ask -> device: {len(device_questions)} questions")
+            return
+
+        # Other tools: forward permission request to device
         inp = req.get("input", {})
-        raw_questions = inp.get("questions", [])
-        if not raw_questions:
-            return
-
-        # Build questions list for device
-        device_questions = []
-        for q in raw_questions:
-            q_text = q.get("question", "")
-            opts = [o.get("label", o.get("value", "")) for o in q.get("options", [])]
-            descs = [o.get("description", "") for o in q.get("options", [])]
-            multi = q.get("multiSelect", False)
-            if opts:
-                msg = {"q": q_text, "opts": opts, "multi": multi}
-                if any(descs):
-                    msg["descs"] = descs
-                device_questions.append(msg)
-
-        if not device_questions:
-            return
-
-        self.pending_ask = {
+        tool_summary = self._summarize_tool_input(tool_name, inp)
+        self.pending_perm = {
             "rid": rid,
-            "questions": raw_questions,  # original format for response
+            "tool_name": tool_name,
         }
-
-        self.bridge.send_ask_multi(self.short_sid, rid, device_questions)
-        print(f"  [{self.short_sid}] Ask -> device: {len(device_questions)} questions")
+        self.bridge.send_permission(self.short_sid, rid, tool_name, tool_summary)
+        print(f"  [{self.short_sid}] Perm -> device: {tool_name}({tool_summary[:60]})")
 
     def _handle_control_response(self, event):
         resp = event.get("response", {})
@@ -584,6 +610,8 @@ class MultiSessionManager:
 
             if msg_type == "ask_answer":
                 await self._handle_ask_answer(msg, req_lib, loop)
+            elif msg_type == "perm_answer":
+                await self._handle_perm_answer(msg, req_lib, loop)
             elif msg_type == "session_switch":
                 sid = msg.get("sid", "")
                 print(f"  Device switched to session {sid}")
@@ -634,6 +662,37 @@ class MultiSessionManager:
             print(f"  [{sid}] Ask answer posted: {resp.status_code} -> {answers}")
         except Exception as e:
             print(f"  [{sid}] Ask answer POST failed: {e}")
+
+    async def _handle_perm_answer(self, msg, req_lib, loop):
+        """Process permission answer from device."""
+        sid = msg.get("sid", "")
+        proc = self.processors.get(sid)
+        if not proc or not proc.pending_perm:
+            print(f"  Perm answer for unknown/no-pending session: {sid}")
+            return
+
+        perm = proc.pending_perm
+        proc.pending_perm = None
+
+        approved = msg.get("approved", False)
+        payload = {
+            "request_id": perm["rid"],
+            "approved": approved,
+            "behavior": "allow" if approved else "deny",
+        }
+
+        full_sid = self._session_map.get(sid, proc.session_id)
+        url = f"{self.server_url}/api/sessions/{full_sid}/permission"
+        try:
+            resp = await loop.run_in_executor(
+                None,
+                lambda: req_lib.post(url, json=payload, timeout=10),
+            )
+            result = "Allowed" if approved else "Denied"
+            print(f"  [{sid}] Perm answer posted: {resp.status_code} -> "
+                  f"{perm['tool_name']} {result}")
+        except Exception as e:
+            print(f"  [{sid}] Perm answer POST failed: {e}")
 
     async def _discovery_loop(self):
         """Periodically poll for new/removed sessions."""

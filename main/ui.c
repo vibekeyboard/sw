@@ -109,6 +109,16 @@ static int s_ask_q_current = 0;
 static lv_obj_t *s_ask_opt_labels[MAX_ASK_OPTIONS];
 static lv_obj_t *s_ask_opt_rows[MAX_ASK_OPTIONS];
 
+/* ── Permission state ── */
+static bool s_perm_active = false;
+static lv_obj_t *s_perm_panel = NULL;
+static char s_perm_sid[12];
+static char s_perm_rid[64];
+static char s_perm_tool[32];
+static char s_perm_args[120];
+static int  s_perm_cursor = 0;  /* 0=Allow, 1=Deny */
+static lv_obj_t *s_perm_opt_labels[2];
+
 /* Ask-mode indicator styles */
 static lv_style_t s_style_cb;
 static lv_style_t s_style_cb_chk;
@@ -120,6 +130,7 @@ static void ui_ask_refresh_highlight(void);
 static void ui_ask_submit(void);
 static void ui_ask_handle_input(const key_event_t *event);
 static void ui_ask_rebuild_panel(void);
+static void ui_perm_handle_input(const key_event_t *event);
 static void ui_rebuild_content(void);
 static void ui_update_subtitle(void);
 static void ui_update_mode_display(void);
@@ -605,7 +616,7 @@ void ui_sync_sessions(const char **sids, const char **names, int count)
 
 void ui_switch_session(int delta)
 {
-    if (s_ask_active) return;  /* Can't switch during ask */
+    if (s_perm_active || s_ask_active) return;  /* Can't switch during perm/ask */
     if (s_session_count <= 1) return;
 
     int new_idx = (s_current_session_idx + delta + s_session_count) % s_session_count;
@@ -760,6 +771,12 @@ void ui_set_session(const char *name)
 
 void ui_on_key_event(const key_event_t *event)
 {
+    /* Permission mode intercept (highest priority) */
+    if (s_perm_active) {
+        ui_perm_handle_input(event);
+        return;
+    }
+
     /* Ask mode intercept */
     if (s_ask_active) {
         ui_ask_handle_input(event);
@@ -1281,4 +1298,269 @@ void ui_show_ask_questions(const char *sid, const char *rid,
                   s_ask_questions[0].cursor);
 
     ESP_LOGI(TAG, "Ask shown: %d questions, rid=%s", q_count, rid);
+}
+
+/* ══════════════════════════════════════════════════════════════ */
+/* ── Permission request UI                                     */
+/* ══════════════════════════════════════════════════════════════ */
+
+#define COLOR_PERM_WARN   0xFFC107  /* yellow for permission title */
+
+bool ui_is_perm_active(void)
+{
+    return s_perm_active;
+}
+
+static void ui_perm_refresh_highlight(void)
+{
+    for (int i = 0; i < 2; i++) {
+        if (!s_perm_opt_labels[i]) continue;
+        if (i == s_perm_cursor) {
+            uint32_t color = (i == 0) ? COLOR_SUCCESS : COLOR_FAILURE;
+            lv_obj_set_style_bg_color(s_perm_opt_labels[i], hex_to_color(color), 0);
+            lv_obj_set_style_bg_opa(s_perm_opt_labels[i], LV_OPA_COVER, 0);
+            lv_obj_set_style_text_color(
+                lv_obj_get_child(s_perm_opt_labels[i], 0),
+                hex_to_color(COLOR_BG), 0);
+        } else {
+            lv_obj_set_style_bg_opa(s_perm_opt_labels[i], LV_OPA_TRANSP, 0);
+            uint32_t color = (i == 0) ? COLOR_SUCCESS : COLOR_FAILURE;
+            lv_obj_set_style_text_color(
+                lv_obj_get_child(s_perm_opt_labels[i], 0),
+                hex_to_color(color), 0);
+        }
+    }
+
+    /* LED feedback: show 2 options on LEDs */
+    bool sel[2] = {s_perm_cursor == 0, s_perm_cursor == 1};
+    leds_ask_show(2, sel, s_perm_cursor);
+}
+
+static void ui_perm_rebuild_panel(void)
+{
+    if (!s_content) return;
+
+    if (s_perm_panel) {
+        lv_obj_delete(s_perm_panel);
+        s_perm_panel = NULL;
+    }
+    memset(s_perm_opt_labels, 0, sizeof(s_perm_opt_labels));
+
+    /* Overlay panel */
+    s_perm_panel = lv_obj_create(s_content);
+    lv_obj_remove_flag(s_perm_panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(s_perm_panel, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_pos(s_perm_panel, 0, 0);
+    lv_obj_add_flag(s_perm_panel, LV_OBJ_FLAG_FLOATING);
+    lv_obj_set_style_bg_color(s_perm_panel, hex_to_color(COLOR_BG), 0);
+    lv_obj_set_style_bg_opa(s_perm_panel, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_perm_panel, 0, 0);
+    lv_obj_set_style_radius(s_perm_panel, 0, 0);
+    lv_obj_set_style_pad_all(s_perm_panel, 6, 0);
+    lv_obj_set_style_pad_gap(s_perm_panel, 4, 0);
+    lv_obj_set_layout(s_perm_panel, LV_LAYOUT_FLEX);
+    lv_obj_set_flex_flow(s_perm_panel, LV_FLEX_FLOW_COLUMN);
+
+    /* Title: "Permission Required" in yellow */
+    lv_obj_t *title = lv_label_create(s_perm_panel);
+    lv_label_set_text(title, LV_SYMBOL_WARNING " Permission Required");
+    lv_obj_set_style_text_color(title, hex_to_color(COLOR_PERM_WARN), 0);
+    lv_obj_set_style_text_font(title, &s_font_14, 0);
+
+    /* Tool name badge */
+    lv_obj_t *badge = lv_obj_create(s_perm_panel);
+    lv_obj_set_size(badge, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    uint32_t badge_color = COLOR_BRAND;
+    if (strcmp(s_perm_tool, "Bash") == 0)       badge_color = 0xDCDCAA;
+    else if (strcmp(s_perm_tool, "Agent") == 0)  badge_color = 0xBB86FC;
+    else if (strcmp(s_perm_tool, "Read") == 0 || strcmp(s_perm_tool, "Edit") == 0
+          || strcmp(s_perm_tool, "Write") == 0)  badge_color = 0x4EC9B0;
+    lv_obj_set_style_bg_color(badge, hex_to_color(badge_color), 0);
+    lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(badge, 4, 0);
+    lv_obj_set_style_pad_hor(badge, 8, 0);
+    lv_obj_set_style_pad_ver(badge, 2, 0);
+    lv_obj_set_style_border_width(badge, 0, 0);
+    lv_obj_clear_flag(badge, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *badge_lbl = lv_label_create(badge);
+    lv_label_set_text(badge_lbl, s_perm_tool);
+    lv_obj_set_style_text_font(badge_lbl, &s_font_12, 0);
+    lv_obj_set_style_text_color(badge_lbl, hex_to_color(COLOR_BG), 0);
+
+    /* Args summary */
+    if (s_perm_args[0]) {
+        lv_obj_t *args_lbl = lv_label_create(s_perm_panel);
+        lv_label_set_text(args_lbl, s_perm_args);
+        lv_obj_set_width(args_lbl, LV_PCT(100));
+        lv_label_set_long_mode(args_lbl, LV_LABEL_LONG_WRAP);
+        lv_obj_set_style_text_color(args_lbl, hex_to_color(COLOR_TEXT), 0);
+        lv_obj_set_style_text_font(args_lbl, &s_font_12, 0);
+    }
+
+    /* Options row: Allow / Deny */
+    lv_obj_t *opts_row = lv_obj_create(s_perm_panel);
+    lv_obj_set_width(opts_row, LV_PCT(100));
+    lv_obj_set_height(opts_row, LV_SIZE_CONTENT);
+    lv_obj_set_layout(opts_row, LV_LAYOUT_FLEX);
+    lv_obj_set_flex_flow(opts_row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(opts_row, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_bg_opa(opts_row, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(opts_row, 0, 0);
+    lv_obj_set_style_pad_all(opts_row, 4, 0);
+    lv_obj_set_style_pad_gap(opts_row, 16, 0);
+    lv_obj_clear_flag(opts_row, LV_OBJ_FLAG_SCROLLABLE);
+
+    static const char *opt_texts[2] = {"  Allow  ", "  Deny  "};
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *btn = lv_obj_create(opts_row);
+        lv_obj_set_size(btn, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+        lv_obj_set_style_radius(btn, 4, 0);
+        lv_obj_set_style_pad_hor(btn, 12, 0);
+        lv_obj_set_style_pad_ver(btn, 4, 0);
+        lv_obj_set_style_border_width(btn, 1, 0);
+        lv_obj_set_style_border_color(btn,
+            hex_to_color(i == 0 ? COLOR_SUCCESS : COLOR_FAILURE), 0);
+        lv_obj_clear_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *lbl = lv_label_create(btn);
+        lv_label_set_text(lbl, opt_texts[i]);
+        lv_obj_set_style_text_font(lbl, &s_font_14, 0);
+        s_perm_opt_labels[i] = btn;
+    }
+
+    /* Hint */
+    lv_obj_t *hint = lv_label_create(s_perm_panel);
+    lv_label_set_text(hint, "Up/Down move | Enter confirm");
+    lv_obj_set_width(hint, LV_PCT(100));
+    lv_obj_set_style_text_color(hint, hex_to_color(COLOR_DIM), 0);
+    lv_obj_set_style_text_font(hint, &s_font_12, 0);
+
+    ui_perm_refresh_highlight();
+}
+
+static void ui_perm_submit(bool approved)
+{
+    char rid_copy[64];
+    char sid_copy[12];
+    memcpy(rid_copy, s_perm_rid, sizeof(rid_copy));
+    memcpy(sid_copy, s_perm_sid, sizeof(sid_copy));
+
+    s_perm_active = false;
+
+    if (lvgl_port_lock(0)) {
+        if (s_perm_panel) {
+            lv_obj_delete(s_perm_panel);
+            s_perm_panel = NULL;
+        }
+
+        /* Show result summary in content */
+        char msg_buf[160];
+        snprintf(msg_buf, sizeof(msg_buf), "%s: %s",
+                 s_perm_tool, approved ? "Allowed" : "Denied");
+
+        lv_obj_t *label = lv_label_create(s_content);
+        lv_label_set_text(label, msg_buf);
+        lv_obj_set_width(label, LV_PCT(100));
+        lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+        lv_obj_set_style_text_color(label,
+            hex_to_color(approved ? COLOR_SUCCESS : COLOR_FAILURE), 0);
+        lv_obj_set_style_text_font(label, &s_font_12, 0);
+
+        /* Store in ring buffer */
+        if (s_current_session_idx >= 0) {
+            session_store_msg(&s_sessions[s_current_session_idx], MSG_TEXT,
+                              msg_buf, approved ? COLOR_SUCCESS : COLOR_FAILURE, 0);
+        }
+
+        lv_obj_scroll_to_y(s_content, LV_COORD_MAX, LV_ANIM_OFF);
+        lvgl_port_unlock();
+    }
+
+    leds_set_ask_mode(false);
+    leds_clear();
+    leds_refresh();
+
+    usb_serial_send_perm_answer(sid_copy, rid_copy, approved);
+}
+
+static void ui_perm_handle_input(const key_event_t *event)
+{
+    if (event->type != KEY_EVENT_PRESS) return;
+
+    switch (event->id) {
+    case 2:             /* Up */
+    case ROTARY_LEFT:
+    case 6:             /* Down */
+    case ROTARY_RIGHT:
+        s_perm_cursor = 1 - s_perm_cursor;
+        if (lvgl_port_lock(0)) {
+            ui_perm_refresh_highlight();
+            lvgl_port_unlock();
+        }
+        break;
+
+    case 4:             /* Enter */
+    case ROTARY_CLICK:
+        ui_perm_submit(s_perm_cursor == 0);
+        break;
+
+    default:
+        break;
+    }
+}
+
+void ui_show_permission(const char *sid, const char *rid,
+                        const char *tool_name, const char *args)
+{
+    if (!s_content) return;
+
+    /* Ignore if already active */
+    if (s_perm_active) {
+        ESP_LOGW(TAG, "Perm already active, ignoring new perm");
+        return;
+    }
+
+    /* Auto-switch to requesting session */
+    if (sid && sid[0]) {
+        int target = find_or_create_session(sid);
+        if (target >= 0 && target != s_current_session_idx) {
+            s_current_session_idx = target;
+            s_sessions[target].has_unread = false;
+            if (lvgl_port_lock(1000)) {
+                ui_rebuild_content();
+                ui_update_subtitle();
+                ui_update_mode_display();
+                lvgl_port_unlock();
+            }
+        }
+    }
+
+    /* Store state */
+    if (sid) {
+        strncpy(s_perm_sid, sid, sizeof(s_perm_sid) - 1);
+        s_perm_sid[sizeof(s_perm_sid) - 1] = '\0';
+    } else {
+        s_perm_sid[0] = '\0';
+    }
+    strncpy(s_perm_rid, rid, sizeof(s_perm_rid) - 1);
+    s_perm_rid[sizeof(s_perm_rid) - 1] = '\0';
+    strncpy(s_perm_tool, tool_name, sizeof(s_perm_tool) - 1);
+    s_perm_tool[sizeof(s_perm_tool) - 1] = '\0';
+    strncpy(s_perm_args, args, sizeof(s_perm_args) - 1);
+    s_perm_args[sizeof(s_perm_args) - 1] = '\0';
+    s_perm_cursor = 0;  /* Default to Allow */
+
+    if (!lvgl_port_lock(1000)) return;
+    ui_dismiss_welcome();
+    ui_perm_rebuild_panel();
+    lvgl_port_unlock();
+
+    s_perm_active = true;
+    leds_set_ask_mode(true);
+    bool sel[2] = {true, false};
+    leds_ask_show(2, sel, 0);
+
+    ESP_LOGI(TAG, "Perm shown: tool=%s rid=%s", tool_name, rid);
 }

@@ -31,6 +31,11 @@ void usb_serial_send_ask_answers(const char *sid, const char *rid,
                                  const usb_ask_answer_t *answers, int q_count);
 
 /**
+ * Send permission answer back to Bridge.
+ */
+void usb_serial_send_perm_answer(const char *sid, const char *rid, bool approved);
+
+/**
  * Notify bridge of device-side session switch.
  */
 void usb_serial_send_session_switch(const char *sid);

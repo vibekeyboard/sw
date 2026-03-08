@@ -51,3 +51,10 @@ void ui_show_ask_questions(const char *sid, const char *rid,
                            const ui_ask_question_t *questions, int q_count);
 
 bool ui_is_ask_active(void);
+
+/* ── Permission request ── */
+
+void ui_show_permission(const char *sid, const char *rid,
+                        const char *tool_name, const char *args);
+
+bool ui_is_perm_active(void);

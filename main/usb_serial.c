@@ -264,6 +264,25 @@ static void handle_cmd_ask(cJSON *root)
     ESP_LOGW(TAG, "ask cmd: unrecognized format");
 }
 
+static void handle_cmd_perm(cJSON *root)
+{
+    const char *sid  = get_sid(root);
+    cJSON *j_rid     = cJSON_GetObjectItem(root, "rid");
+    cJSON *j_tool    = cJSON_GetObjectItem(root, "tool");
+    cJSON *j_args    = cJSON_GetObjectItem(root, "args");
+
+    if (!cJSON_IsString(j_rid) || !cJSON_IsString(j_tool)) {
+        ESP_LOGW(TAG, "perm cmd missing 'rid' or 'tool'");
+        return;
+    }
+
+    const char *args = cJSON_IsString(j_args) ? j_args->valuestring : "";
+
+    ESP_LOGI(TAG, "Perm cmd: sid=%s rid=%s tool=%s args=%.40s",
+             sid ? sid : "-", j_rid->valuestring, j_tool->valuestring, args);
+    ui_show_permission(sid, j_rid->valuestring, j_tool->valuestring, args);
+}
+
 static void handle_cmd_mode(cJSON *root)
 {
     const char *sid = get_sid(root);
@@ -337,6 +356,8 @@ static void handle_rx_data(const char *line)
             handle_cmd_sessions(root);
         } else if (strcmp(cmd->valuestring, "ask") == 0) {
             handle_cmd_ask(root);
+        } else if (strcmp(cmd->valuestring, "perm") == 0) {
+            handle_cmd_perm(root);
         } else if (strcmp(cmd->valuestring, "ping") == 0) {
             ESP_LOGI(TAG, "Ping received, cdc_connected=%d", s_cdc_connected);
             const char *resp = "{\"type\":\"pong\",\"device\":\"vibekeyboard\"}\n";
@@ -482,6 +503,32 @@ void usb_serial_send_ask_answers(const char *sid, const char *rid,
         }
         cJSON_AddItemToArray(arr, entry);
     }
+
+    char *json_str = cJSON_PrintUnformatted(root);
+    if (json_str) {
+        size_t len = strlen(json_str);
+        char *buf = malloc(len + 2);
+        if (buf) {
+            memcpy(buf, json_str, len);
+            buf[len] = '\n';
+            buf[len + 1] = '\0';
+            usb_serial_send(buf, len + 1);
+            free(buf);
+        }
+        cJSON_free(json_str);
+    }
+    cJSON_Delete(root);
+}
+
+void usb_serial_send_perm_answer(const char *sid, const char *rid, bool approved)
+{
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "type", "perm_answer");
+    if (sid && sid[0]) {
+        cJSON_AddStringToObject(root, "sid", sid);
+    }
+    cJSON_AddStringToObject(root, "rid", rid);
+    cJSON_AddBoolToObject(root, "approved", approved);
 
     char *json_str = cJSON_PrintUnformatted(root);
     if (json_str) {
