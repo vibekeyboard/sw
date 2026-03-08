@@ -11,20 +11,14 @@ static const char *TAG = "leds";
 
 static led_strip_handle_t s_strip = NULL;
 
-/* Simple color palette for key press effect */
-static const uint8_t colors[][3] = {
-    {255,   0,   0},  /* red */
-    {  0, 255,   0},  /* green */
-    {  0,   0, 255},  /* blue */
-    {255, 255,   0},  /* yellow */
-    {  0, 255, 255},  /* cyan */
-    {255,   0, 255},  /* magenta */
-    {255, 128,   0},  /* orange */
-    {128,   0, 255},  /* purple */
-};
-#define NUM_COLORS (sizeof(colors) / sizeof(colors[0]))
+/* Brand color: #D77757 */
+#define BRAND_R 215
+#define BRAND_G 119
+#define BRAND_B  87
 
-static uint8_t s_color_idx = 0;
+/* Base color for each LED (restored on key release) */
+static uint8_t s_base_colors[LED_COUNT][3];
+
 static bool s_ask_mode = false;
 
 static void key_led_callback(const key_event_t *event)
@@ -38,24 +32,23 @@ static void key_led_callback(const key_event_t *event)
     }
 
     if (event->type == KEY_EVENT_PRESS) {
-        const uint8_t *c = colors[s_color_idx % NUM_COLORS];
-        led_strip_set_pixel(s_strip, event->id, c[0], c[1], c[2]);
-        s_color_idx++;
+        led_strip_set_pixel(s_strip, event->id, 255, 255, 255);
     } else {
-        /* Turn off on release */
-        led_strip_set_pixel(s_strip, event->id, 0, 0, 0);
+        /* Restore base color on release */
+        const uint8_t *c = s_base_colors[event->id];
+        led_strip_set_pixel(s_strip, event->id, c[0], c[1], c[2]);
     }
     led_strip_refresh(s_strip);
 }
 
 esp_err_t leds_init(void)
 {
-    ESP_LOGI(TAG, "Initializing WS2816B LED strip");
+    ESP_LOGI(TAG, "Initializing WS2813 LED strip");
 
     led_strip_config_t strip_config = {
         .strip_gpio_num = LED_GPIO,
         .max_leds = LED_COUNT,
-        .led_model = LED_MODEL_WS2816,
+        .led_model = LED_MODEL_WS2812,
         .color_component_format = LED_STRIP_COLOR_COMPONENT_FMT_GRB,
         .flags = {
             .invert_out = false,
@@ -73,8 +66,8 @@ esp_err_t leds_init(void)
 
     ESP_RETURN_ON_ERROR(led_strip_new_rmt_device(&strip_config, &rmt_config, &s_strip), TAG, "LED strip init failed");
 
-    /* Start with all LEDs off */
-    ESP_ERROR_CHECK(led_strip_clear(s_strip));
+    /* All LEDs off by default (s_base_colors is zero-initialized) */
+    led_strip_clear(s_strip);
 
     /* Register key press callback */
     ESP_RETURN_ON_ERROR(keys_register_callback(key_led_callback), TAG, "LED callback register failed");
@@ -104,6 +97,26 @@ esp_err_t leds_clear(void)
 void leds_set_ask_mode(bool active)
 {
     s_ask_mode = active;
+    if (!active) {
+        /* Restore all base colors when leaving ask mode */
+        for (int i = 0; i < LED_COUNT; i++) {
+            const uint8_t *c = s_base_colors[i];
+            led_strip_set_pixel(s_strip, i, c[0], c[1], c[2]);
+        }
+        led_strip_refresh(s_strip);
+    }
+}
+
+void leds_set_mode_color(uint8_t r, uint8_t g, uint8_t b)
+{
+    if (!s_strip) return;
+    s_base_colors[LED_MODE_KEY][0] = r;
+    s_base_colors[LED_MODE_KEY][1] = g;
+    s_base_colors[LED_MODE_KEY][2] = b;
+    if (!s_ask_mode) {
+        led_strip_set_pixel(s_strip, LED_MODE_KEY, r, g, b);
+        led_strip_refresh(s_strip);
+    }
 }
 
 void leds_ask_show(int opt_count, const bool *selected, int cursor)

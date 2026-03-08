@@ -42,6 +42,7 @@ void ui_set_session(const char *name);
 typedef struct {
     const char *question;
     const char *options[MAX_ASK_OPTIONS];
+    const char *descriptions[MAX_ASK_OPTIONS];
     int opt_count;
     bool multi_select;
 } ui_ask_question_t;

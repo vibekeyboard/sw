@@ -4,7 +4,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#define LED_COUNT 8
+#define LED_COUNT    8
+#define LED_MODE_KEY 0
 
 /**
  * Initialize LED strip (WS2816B on GPIO36, 8 LEDs).
@@ -36,3 +37,9 @@ void leds_set_ask_mode(bool active);
  * Update LEDs for ask mode: show selection state per option.
  */
 void leds_ask_show(int opt_count, const bool *selected, int cursor);
+
+/**
+ * Set the base color for the mode key LED.
+ * Takes effect immediately (unless in ask mode).
+ */
+void leds_set_mode_color(uint8_t r, uint8_t g, uint8_t b);

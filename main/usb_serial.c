@@ -5,11 +5,13 @@
 
 #include "esp_check.h"
 #include "tinyusb.h"
+#include "tusb.h"
 #include "tinyusb_default_config.h"
 #include "tinyusb_cdc_acm.h"
 #include "esp_log.h"
 #include "cJSON.h"
 #include "freertos/stream_buffer.h"
+#include "freertos/timers.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -18,13 +20,45 @@
 static const char *TAG = "usb_serial";
 
 #define RX_BUF_SIZE      256      /* CDC read temp buffer */
-#define LINE_BUF_SIZE    2048     /* JSON line accumulator */
-#define STREAM_BUF_SIZE  4096     /* StreamBuffer capacity */
-#define RX_TASK_STACK    8192     /* rx_process_task stack */
+#define LINE_BUF_SIZE    5120     /* JSON line accumulator */
+#define STREAM_BUF_SIZE  8192     /* StreamBuffer capacity */
+#define RX_TASK_STACK    4096     /* rx_process_task stack */
 
 static uint8_t s_rx_buf[RX_BUF_SIZE];
 static StreamBufferHandle_t s_rx_stream;
 static bool    s_cdc_connected = false;
+
+static void heartbeat_timer_cb(TimerHandle_t timer)
+{
+    bool mounted = tud_mounted();
+    bool ready = tud_ready();
+    bool connected = tud_cdc_n_connected(0);
+    uint32_t avail = tud_cdc_n_available(0);
+
+    ESP_LOGI(TAG, "HB: mounted=%d ready=%d connected=%d avail=%lu cdc_conn=%d",
+             mounted, ready, connected, (unsigned long)avail, s_cdc_connected);
+
+    /* Fallback: if FIFO has data but callback missed, read directly */
+    if (avail > 0) {
+        ESP_LOGW(TAG, "Data in CDC FIFO but callback missed! Reading %lu bytes", (unsigned long)avail);
+        uint8_t tmp[256];
+        while (tud_cdc_n_available(0) > 0) {
+            uint32_t n = tud_cdc_n_read(0, tmp, sizeof(tmp));
+            if (n > 0) {
+                xStreamBufferSend(s_rx_stream, tmp, n, 0);
+            }
+        }
+    } else if (mounted && ready) {
+        /* FIFO empty — trigger a zero-read to re-arm OUT endpoint via _prep_out_transaction() */
+        tud_cdc_n_read(0, NULL, 0);
+    }
+
+    /* Heartbeat */
+    if (s_cdc_connected) {
+        const char *hb = "{\"type\":\"heartbeat\"}\n";
+        usb_serial_send(hb, strlen(hb));
+    }
+}
 
 static const char *rotary_dir_str(uint8_t id)
 {
@@ -197,6 +231,26 @@ static void handle_cmd_ask(cJSON *root)
                     }
                 }
             }
+
+            /* Parse optional descriptions array */
+            cJSON *jdescs = cJSON_GetObjectItem(jq, "descs");
+            if (cJSON_IsArray(jdescs)) {
+                int di = 0;
+                cJSON *desc_item;
+                cJSON_ArrayForEach(desc_item, jdescs) {
+                    if (di < questions[qi].opt_count) {
+                        questions[qi].descriptions[di] = cJSON_IsString(desc_item) ? desc_item->valuestring : "";
+                        di++;
+                    }
+                }
+                for (; di < questions[qi].opt_count; di++) {
+                    questions[qi].descriptions[di] = "";
+                }
+            } else {
+                for (int di = 0; di < questions[qi].opt_count; di++) {
+                    questions[qi].descriptions[di] = "";
+                }
+            }
             qi++;
         }
 
@@ -262,7 +316,7 @@ static void handle_rx_data(const char *line)
 {
     cJSON *root = cJSON_Parse(line);
     if (!root) {
-        ESP_LOGD(TAG, "JSON parse failed: %s", line);
+        ESP_LOGW(TAG, "JSON parse failed: %s", line);
         return;
     }
 
@@ -282,6 +336,11 @@ static void handle_rx_data(const char *line)
             handle_cmd_sessions(root);
         } else if (strcmp(cmd->valuestring, "ask") == 0) {
             handle_cmd_ask(root);
+        } else if (strcmp(cmd->valuestring, "ping") == 0) {
+            ESP_LOGI(TAG, "Ping received, cdc_connected=%d", s_cdc_connected);
+            const char *resp = "{\"type\":\"pong\",\"device\":\"vibekeyboard\"}\n";
+            esp_err_t ret = usb_serial_send(resp, strlen(resp));
+            ESP_LOGI(TAG, "Pong send result: %s", esp_err_to_name(ret));
         } else {
             ESP_LOGD(TAG, "Unknown cmd: %s", cmd->valuestring);
         }
@@ -296,6 +355,7 @@ static void cdc_rx_callback(int itf, cdcacm_event_t *event)
     size_t rx_size = 0;
     esp_err_t ret = tinyusb_cdcacm_read(itf, s_rx_buf, sizeof(s_rx_buf), &rx_size);
     if (ret != ESP_OK || rx_size == 0) return;
+    s_cdc_connected = true;   /* Mark connected on any received data */
     size_t sent = xStreamBufferSend(s_rx_stream, s_rx_buf, rx_size, 0);
     if (sent < rx_size) {
         ESP_LOGW(TAG, "StreamBuffer overflow: %d/%d bytes dropped",
@@ -310,6 +370,8 @@ static void rx_process_task(void *arg)
     size_t line_len = 0;
     uint8_t tmp[256];
     int msg_count = 0;
+
+    ESP_LOGI(TAG, "rx_process_task started");
 
     while (1) {
         size_t n = xStreamBufferReceive(s_rx_stream, tmp, sizeof(tmp), portMAX_DELAY);
@@ -366,10 +428,18 @@ esp_err_t usb_serial_init(void)
     ESP_RETURN_ON_ERROR(tinyusb_cdcacm_init(&acm_cfg), TAG, "CDC ACM init failed");
 
     /* Spawn RX processing task (priority 4, below TinyUSB's 5) */
-    xTaskCreate(rx_process_task, "rx_proc", RX_TASK_STACK, NULL, 4, NULL);
+    BaseType_t ret_task = xTaskCreate(rx_process_task, "rx_proc", RX_TASK_STACK, NULL, 4, NULL);
+    if (ret_task != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create rx_process_task! free heap=%lu",
+                 (unsigned long)esp_get_free_heap_size());
+    }
 
     /* Register key event callback for USB reporting */
     ESP_RETURN_ON_ERROR(keys_register_callback(key_usb_callback), TAG, "USB callback register failed");
+
+    /* Heartbeat timer: send periodic JSON when CDC connected (diagnostic) */
+    TimerHandle_t hb_timer = xTimerCreate("hb", pdMS_TO_TICKS(2000), pdTRUE, NULL, heartbeat_timer_cb);
+    xTimerStart(hb_timer, 0);
 
     ESP_LOGI(TAG, "USB CDC initialized");
     return ESP_OK;
@@ -378,10 +448,18 @@ esp_err_t usb_serial_init(void)
 esp_err_t usb_serial_send(const char *data, size_t len)
 {
     if (!s_cdc_connected) {
+        ESP_LOGD(TAG, "Send skipped: not connected");
         return ESP_OK;
     }
-    tinyusb_cdcacm_write_queue(TINYUSB_CDC_ACM_0, (const uint8_t *)data, len);
-    return tinyusb_cdcacm_write_flush(TINYUSB_CDC_ACM_0, pdMS_TO_TICKS(100));
+    size_t queued = tinyusb_cdcacm_write_queue(TINYUSB_CDC_ACM_0, (const uint8_t *)data, len);
+    if (queued < len) {
+        ESP_LOGW(TAG, "Write queue partial: %d/%d bytes", (int)queued, (int)len);
+    }
+    esp_err_t ret = tinyusb_cdcacm_write_flush(TINYUSB_CDC_ACM_0, pdMS_TO_TICKS(200));
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "Write flush failed: %s", esp_err_to_name(ret));
+    }
+    return ret;
 }
 
 void usb_serial_send_ask_answers(const char *sid, const char *rid,

@@ -90,6 +90,7 @@ static lv_obj_t *s_welcome = NULL;
 typedef struct {
     char question[128];
     char opts[MAX_ASK_OPTIONS][48];
+    char descs[MAX_ASK_OPTIONS][64];
     int opt_count;
     bool multi;
     int cursor;
@@ -296,6 +297,10 @@ static void ui_update_mode_display(void)
     }
     lv_label_set_text(s_footer_label, s_mode_texts[mode]);
     lv_obj_set_style_text_color(s_footer_label, hex_to_color(s_mode_colors[mode]), 0);
+
+    /* Update mode key LED color */
+    uint32_t c = s_mode_colors[mode];
+    leds_set_mode_color((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
 }
 
 /* ── Subtitle ── */
@@ -935,6 +940,9 @@ static void ui_ask_rebuild_panel(void)
         lv_obj_set_style_border_width(row, 0, 0);
         lv_obj_set_style_radius(row, 3, 0);
         lv_obj_set_style_pad_all(row, 2, 0);
+        lv_obj_set_style_pad_gap(row, 0, 0);
+        lv_obj_set_layout(row, LV_LAYOUT_FLEX);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_COLUMN);
         lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
         s_ask_opt_rows[i] = row;
 
@@ -954,6 +962,16 @@ static void ui_ask_rebuild_panel(void)
         }
 
         s_ask_opt_labels[i] = cb;
+
+        if (q->descs[i][0]) {
+            lv_obj_t *desc_lbl = lv_label_create(row);
+            lv_label_set_text(desc_lbl, q->descs[i]);
+            lv_obj_set_width(desc_lbl, LV_PCT(100));
+            lv_label_set_long_mode(desc_lbl, LV_LABEL_LONG_WRAP);
+            lv_obj_set_style_text_color(desc_lbl, hex_to_color(COLOR_DIM), 0);
+            lv_obj_set_style_text_font(desc_lbl, &s_font_12, 0);
+            lv_obj_set_style_pad_left(desc_lbl, 22, 0);
+        }
     }
 
     /* Hint label */
@@ -981,22 +999,12 @@ static void ui_ask_submit(void)
 {
     /* Build answer arrays */
     usb_ask_answer_t answers[MAX_ASK_QUESTIONS];
-    char summary[320] = "";
-    int soff = 0;
 
     for (int q = 0; q < s_ask_q_count; q++) {
         answers[q].count = 0;
         for (int i = 0; i < s_ask_questions[q].opt_count; i++) {
             if (s_ask_questions[q].selected[i]) {
                 answers[q].sel[answers[q].count++] = i;
-                /* Build summary text */
-                if (soff > 0 && soff < (int)sizeof(summary) - 2) {
-                    summary[soff++] = ',';
-                    summary[soff++] = ' ';
-                }
-                int n = snprintf(summary + soff, sizeof(summary) - soff, "%s",
-                                 s_ask_questions[q].opts[i]);
-                if (n > 0) soff += n;
             }
         }
     }
@@ -1015,27 +1023,47 @@ static void ui_ask_submit(void)
             s_ask_panel = NULL;
         }
 
-        /* Show summary in content */
-        char msg_buf[384];
-        snprintf(msg_buf, sizeof(msg_buf), "Q: answered -> %s", summary);
+        /* Show per-question summary in content */
+        for (int q = 0; q < s_ask_q_count; q++) {
+            /* Build answer part: selected option labels joined by ", " */
+            char ans_part[160] = "";
+            int aoff = 0;
+            for (int i = 0; i < s_ask_questions[q].opt_count; i++) {
+                if (s_ask_questions[q].selected[i]) {
+                    if (aoff > 0 && aoff < (int)sizeof(ans_part) - 2) {
+                        ans_part[aoff++] = ',';
+                        ans_part[aoff++] = ' ';
+                    }
+                    int n = snprintf(ans_part + aoff, sizeof(ans_part) - aoff, "%s",
+                                     s_ask_questions[q].opts[i]);
+                    if (n > 0) aoff += n;
+                }
+            }
 
-        lv_obj_t *label = lv_label_create(s_content);
-        lv_label_set_text(label, msg_buf);
-        lv_obj_set_width(label, LV_PCT(100));
-        lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
-        lv_obj_set_style_text_color(label, hex_to_color(COLOR_SUCCESS), 0);
-        lv_obj_set_style_text_font(label, &s_font_12, 0);
+            /* Build full line: "Q: {question} -> {answer}" */
+            char msg_buf[384];
+            snprintf(msg_buf, sizeof(msg_buf), "Q: %.120s -> %s",
+                     s_ask_questions[q].question, ans_part);
+
+            lv_obj_t *label = lv_label_create(s_content);
+            lv_label_set_text(label, msg_buf);
+            lv_obj_set_width(label, LV_PCT(100));
+            lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+            lv_obj_set_style_text_color(label, hex_to_color(COLOR_SUCCESS), 0);
+            lv_obj_set_style_text_font(label, &s_font_12, 0);
+
+            /* Store in ring buffer */
+            if (s_current_session_idx >= 0) {
+                char rbuf[160];
+                snprintf(rbuf, sizeof(rbuf), "Q: %.60s -> %.80s",
+                         s_ask_questions[q].question, ans_part);
+                session_store_msg(&s_sessions[s_current_session_idx], MSG_TEXT,
+                                  rbuf, COLOR_SUCCESS, 0);
+            }
+        }
 
         lv_obj_scroll_to_y(s_content, LV_COORD_MAX, LV_ANIM_OFF);
         lvgl_port_unlock();
-    }
-
-    /* Also store summary in session ring buffer */
-    if (s_current_session_idx >= 0) {
-        char rbuf[160];
-        snprintf(rbuf, sizeof(rbuf), "Q: answered -> %.140s", summary);
-        session_store_msg(&s_sessions[s_current_session_idx], MSG_TEXT,
-                          rbuf, COLOR_SUCCESS, 0);
     }
 
     leds_set_ask_mode(false);
@@ -1129,7 +1157,7 @@ static void ui_ask_handle_input(const key_event_t *event)
     ask_question_state_t *q = &s_ask_questions[s_ask_q_current];
 
     switch (event->id) {
-    case 1:             /* Up (id=1) */
+    case 2:             /* Up (id=2, KEY2) */
     case ROTARY_LEFT:
         q->cursor = (q->cursor - 1 + q->opt_count) % q->opt_count;
         if (lvgl_port_lock(0)) {
@@ -1138,7 +1166,7 @@ static void ui_ask_handle_input(const key_event_t *event)
         }
         break;
 
-    case 5:             /* Down (id=5) */
+    case 6:             /* Down (id=6, KEY6) */
     case ROTARY_RIGHT:
         q->cursor = (q->cursor + 1) % q->opt_count;
         if (lvgl_port_lock(0)) {
@@ -1147,11 +1175,11 @@ static void ui_ask_handle_input(const key_event_t *event)
         }
         break;
 
-    case 4:             /* Left (id=4): previous question */
+    case 7:             /* Left (id=7, KEY7): previous question */
         ui_ask_advance_question(-1);
         break;
 
-    case 6:             /* Right (id=6): next question / confirm multi-select */
+    case 5:             /* Right (id=5, KEY5): next question / confirm multi-select */
         if (s_ask_q_count > 1) {
             ui_ask_advance_question(1);
         } else if (q->multi) {
@@ -1167,7 +1195,7 @@ static void ui_ask_handle_input(const key_event_t *event)
         }
         break;
 
-    case 7:             /* Enter (id=7) */
+    case 4:             /* Enter (id=4, KEY4) */
     case ROTARY_CLICK:
         ui_ask_confirm_current();
         break;
@@ -1230,6 +1258,12 @@ void ui_show_ask_questions(const char *sid, const char *rid,
         for (int oi = 0; oi < qs->opt_count && oi < MAX_ASK_OPTIONS; oi++) {
             strncpy(qs->opts[oi], questions[qi].options[oi], sizeof(qs->opts[oi]) - 1);
             qs->opts[oi][sizeof(qs->opts[oi]) - 1] = '\0';
+            if (questions[qi].descriptions[oi] && questions[qi].descriptions[oi][0]) {
+                strncpy(qs->descs[oi], questions[qi].descriptions[oi], sizeof(qs->descs[oi]) - 1);
+                qs->descs[oi][sizeof(qs->descs[oi]) - 1] = '\0';
+            } else {
+                qs->descs[oi][0] = '\0';
+            }
         }
     }
 

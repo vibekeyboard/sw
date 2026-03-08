@@ -31,12 +31,38 @@ class BridgeServer:
         self._writer_thread = None
 
     def connect(self):
-        if not self.port:
-            self.port = self._find_device()
-        self.ser = serial.Serial(self.port, self.baudrate, timeout=1, write_timeout=2)
+        if self.port:
+            # User-specified port: use directly, warn if handshake fails
+            self.ser = serial.Serial(self.port, self.baudrate, timeout=1, write_timeout=2)
+            if not self._handshake():
+                print(f"Warning: No handshake response from {self.port}, continuing anyway")
+            else:
+                print(f"Connected to VibeKeyboard on {self.port}")
+        else:
+            # Auto-detect: try each candidate with handshake
+            candidates = self._find_candidates()
+            for port_info in candidates:
+                print(f"  Trying {port_info.device}...")
+                try:
+                    self.ser = serial.Serial(port_info.device, self.baudrate,
+                                             timeout=1, write_timeout=2)
+                except serial.SerialException as e:
+                    print(f"    Failed to open: {e}")
+                    continue
+                if self._handshake():
+                    print(f"Connected to VibeKeyboard on {port_info.device}")
+                    break
+                print(f"    No handshake response")
+                self.ser.close()
+                self.ser = None
+            else:
+                print("No VibeKeyboard device responded. Available Espressif ports:")
+                for p in candidates:
+                    print(f"  {p.device}: {p.description}")
+                sys.exit(1)
+
         self._writer_thread = threading.Thread(target=self._writer_loop, daemon=True)
         self._writer_thread.start()
-        print(f"Connected to {self.port}")
 
     def disconnect(self):
         if self._writer_thread:
@@ -109,16 +135,56 @@ class BridgeServer:
             except Exception as e:
                 print(f"  Serial write error: {e}")
 
+    def _handshake(self, timeout=3.0):
+        """Send ping, wait for pong. Returns True if VibeKeyboard responded."""
+        import time
+        # Wait for USB settle + set DTR/RTS to notify device
+        time.sleep(0.5)
+        self.ser.dtr = True
+        self.ser.rts = True
+        time.sleep(0.1)
+        self.ser.reset_input_buffer()
+
+        # Try up to 3 pings, 1s timeout each
+        for attempt in range(3):
+            self.ser.write(b'{"cmd":"ping"}\n')
+            self.ser.flush()
+            deadline = time.time() + 1.0
+            while time.time() < deadline:
+                self.ser.timeout = max(0.1, deadline - time.time())
+                line = self.ser.readline()
+                if line:
+                    text = line.decode("utf-8", errors="replace").strip()
+                    print(f"    [{attempt}] RX: {text}")
+                    try:
+                        msg = json.loads(text)
+                        if msg.get("type") == "pong" and msg.get("device") == "vibekeyboard":
+                            return True
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        continue
+        return False
+
     @staticmethod
-    def _find_device():
+    def _find_candidates():
+        """Return Espressif USB ports, CDC-preferred order."""
+        candidates = []
         for port in serial.tools.list_ports.comports():
             if port.vid == ESPRESSIF_VID:
-                print(f"Found Espressif device: {port.device} ({port.description})")
-                return port.device
-        print("No Espressif USB device found. Available ports:")
-        for port in serial.tools.list_ports.comports():
-            print(f"  {port.device}: {port.description} (VID={port.vid:#06x})" if port.vid else f"  {port.device}: {port.description}")
-        sys.exit(1)
+                candidates.append(port)
+
+        if not candidates:
+            print("No Espressif USB device found. All ports:")
+            for port in serial.tools.list_ports.comports():
+                desc = f"  {port.device}: {port.description}"
+                if port.vid:
+                    desc += f" (VID={port.vid:#06x})"
+                print(desc)
+            sys.exit(1)
+
+        # CDC ACM (usbmodem) first, then UART (usbserial)
+        cdc = [p for p in candidates if "usbmodem" in p.device.lower()]
+        uart = [p for p in candidates if p not in cdc]
+        return cdc + uart
 
 
 # ─── Event Processor ──────────────────────────────────────────
@@ -255,9 +321,13 @@ class EventProcessor:
         for q in raw_questions:
             q_text = q.get("question", "")
             opts = [o.get("label", o.get("value", "")) for o in q.get("options", [])]
+            descs = [o.get("description", "") for o in q.get("options", [])]
             multi = q.get("multiSelect", False)
             if opts:
-                device_questions.append({"q": q_text, "opts": opts, "multi": multi})
+                msg = {"q": q_text, "opts": opts, "multi": multi}
+                if any(descs):
+                    msg["descs"] = descs
+                device_questions.append(msg)
 
         if not device_questions:
             return
