@@ -1172,6 +1172,7 @@ static void ui_ask_handle_input(const key_event_t *event)
     if (s_ask_q_count <= 0) return;
 
     ask_question_state_t *q = &s_ask_questions[s_ask_q_current];
+    if (q->opt_count <= 0) return;  /* guard against divide-by-zero */
 
     switch (event->id) {
     case 2:             /* Up (id=2, KEY2) */

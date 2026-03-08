@@ -10,6 +10,7 @@
 #include "tinyusb_cdc_acm.h"
 #include "esp_log.h"
 #include "cJSON.h"
+#include "freertos/semphr.h"
 #include "freertos/stream_buffer.h"
 #include "freertos/timers.h"
 
@@ -18,6 +19,8 @@
 #include <stdlib.h>
 
 static const char *TAG = "usb_serial";
+
+static SemaphoreHandle_t s_send_mutex = NULL;
 
 #define RX_BUF_SIZE      256      /* CDC read temp buffer */
 #define LINE_BUF_SIZE    5120     /* JSON line accumulator */
@@ -30,31 +33,9 @@ static bool    s_cdc_connected = false;
 
 static void heartbeat_timer_cb(TimerHandle_t timer)
 {
-    bool mounted = tud_mounted();
-    bool ready = tud_ready();
-    bool connected = tud_cdc_n_connected(0);
-    uint32_t avail = tud_cdc_n_available(0);
+    ESP_LOGI(TAG, "HB: cdc_conn=%d heap=%lu",
+             s_cdc_connected, (unsigned long)esp_get_free_heap_size());
 
-    ESP_LOGI(TAG, "HB: mounted=%d ready=%d connected=%d avail=%lu cdc_conn=%d heap=%lu",
-             mounted, ready, connected, (unsigned long)avail, s_cdc_connected,
-             (unsigned long)esp_get_free_heap_size());
-
-    /* Fallback: if FIFO has data but callback missed, read directly */
-    if (avail > 0) {
-        ESP_LOGW(TAG, "Data in CDC FIFO but callback missed! Reading %lu bytes", (unsigned long)avail);
-        uint8_t tmp[256];
-        while (tud_cdc_n_available(0) > 0) {
-            uint32_t n = tud_cdc_n_read(0, tmp, sizeof(tmp));
-            if (n > 0) {
-                xStreamBufferSend(s_rx_stream, tmp, n, 0);
-            }
-        }
-    } else if (mounted && ready) {
-        /* FIFO empty — trigger a zero-read to re-arm OUT endpoint via _prep_out_transaction() */
-        tud_cdc_n_read(0, NULL, 0);
-    }
-
-    /* Heartbeat */
     if (s_cdc_connected) {
         const char *hb = "{\"type\":\"heartbeat\"}\n";
         usb_serial_send(hb, strlen(hb));
@@ -396,7 +377,18 @@ static void rx_process_task(void *arg)
     ESP_LOGI(TAG, "rx_process_task started");
 
     while (1) {
-        size_t n = xStreamBufferReceive(s_rx_stream, tmp, sizeof(tmp), portMAX_DELAY);
+        size_t n = xStreamBufferReceive(s_rx_stream, tmp, sizeof(tmp), pdMS_TO_TICKS(2000));
+        if (n == 0) {
+            /* Timeout: check if CDC FIFO has data the callback missed */
+            if (tud_mounted() && tud_cdc_n_available(0) > 0) {
+                ESP_LOGW(TAG, "Fallback: reading stale CDC FIFO data");
+                while (tud_cdc_n_available(0) > 0) {
+                    uint32_t rd = tud_cdc_n_read(0, tmp, sizeof(tmp));
+                    if (rd > 0) xStreamBufferSend(s_rx_stream, tmp, rd, 0);
+                }
+            }
+            continue;
+        }
         for (size_t i = 0; i < n; i++) {
             char c = (char)tmp[i];
             if (c == '\n') {
@@ -432,6 +424,10 @@ static void cdc_line_state_callback(int itf, cdcacm_event_t *event)
 esp_err_t usb_serial_init(void)
 {
     ESP_LOGI(TAG, "Initializing USB CDC");
+
+    /* Create send mutex for thread-safe USB writes */
+    s_send_mutex = xSemaphoreCreateMutex();
+    assert(s_send_mutex);
 
     /* Create stream buffer for CDC RX decoupling */
     s_rx_stream = xStreamBufferCreate(STREAM_BUF_SIZE, 1);
@@ -473,6 +469,10 @@ esp_err_t usb_serial_send(const char *data, size_t len)
         ESP_LOGD(TAG, "Send skipped: not connected");
         return ESP_OK;
     }
+    if (s_send_mutex && xSemaphoreTake(s_send_mutex, pdMS_TO_TICKS(500)) != pdTRUE) {
+        ESP_LOGW(TAG, "Send mutex timeout");
+        return ESP_ERR_TIMEOUT;
+    }
     size_t queued = tinyusb_cdcacm_write_queue(TINYUSB_CDC_ACM_0, (const uint8_t *)data, len);
     if (queued < len) {
         ESP_LOGW(TAG, "Write queue partial: %d/%d bytes", (int)queued, (int)len);
@@ -481,6 +481,7 @@ esp_err_t usb_serial_send(const char *data, size_t len)
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "Write flush failed: %s", esp_err_to_name(ret));
     }
+    if (s_send_mutex) xSemaphoreGive(s_send_mutex);
     return ret;
 }
 
@@ -488,6 +489,7 @@ void usb_serial_send_ask_answers(const char *sid, const char *rid,
                                  const usb_ask_answer_t *answers, int q_count)
 {
     cJSON *root = cJSON_CreateObject();
+    if (!root) return;
     cJSON_AddStringToObject(root, "type", "ask_answer");
     if (sid && sid[0]) {
         cJSON_AddStringToObject(root, "sid", sid);
@@ -523,6 +525,7 @@ void usb_serial_send_ask_answers(const char *sid, const char *rid,
 void usb_serial_send_perm_answer(const char *sid, const char *rid, bool approved)
 {
     cJSON *root = cJSON_CreateObject();
+    if (!root) return;
     cJSON_AddStringToObject(root, "type", "perm_answer");
     if (sid && sid[0]) {
         cJSON_AddStringToObject(root, "sid", sid);
@@ -549,6 +552,7 @@ void usb_serial_send_perm_answer(const char *sid, const char *rid, bool approved
 void usb_serial_send_session_switch(const char *sid)
 {
     cJSON *root = cJSON_CreateObject();
+    if (!root) return;
     cJSON_AddStringToObject(root, "type", "session_switch");
     cJSON_AddStringToObject(root, "sid", sid ? sid : "");
 
