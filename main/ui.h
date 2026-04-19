@@ -3,24 +3,24 @@
 #include "keys.h"
 #include <stdbool.h>
 
-/* 初始化终端 UI（须在 display_init 之后调用） */
+/* Initialize terminal UI (must be called after display_init) */
 esp_err_t ui_init(void);
 
-/* 按键事件回调，注册到 keys_register_callback */
+/* Key event callback, register with keys_register_callback */
 void ui_on_key_event(const key_event_t *event);
 
-/* ── Session 管理 ── */
+/* ── Session management ── */
 
-/* 同步 session 列表（来自 bridge cmd:sessions） */
+/* Sync session list (from bridge cmd:sessions) */
 void ui_sync_sessions(const char **sids, const char **names, int count);
 
-/* 切换 session，delta: +1=next, -1=prev */
+/* Switch session, delta: +1=next, -1=prev */
 void ui_switch_session(int delta);
 
 int  ui_get_current_session_idx(void);
 const char* ui_get_current_session_sid(void);
 
-/* ── 消息/工具/模式 (带 sid 路由，sid=NULL 路由到当前 session) ── */
+/* ── Message/Tool/Mode (with sid routing; sid=NULL routes to current session) ── */
 
 void ui_add_message(const char *sid, const char *text,
                     uint32_t color_hex, uint32_t bg_color_hex);
@@ -31,7 +31,7 @@ void ui_add_tool_activity(const char *sid, const char *toolname, const char *arg
 
 void ui_set_mode(const char *sid, const char *mode_name);
 
-/* Legacy: 仅设置 subtitle 文本 */
+/* Legacy: only set subtitle text */
 void ui_set_session(const char *name);
 
 /* ── Multi-question Ask ── */

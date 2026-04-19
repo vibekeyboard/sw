@@ -1,20 +1,38 @@
 # VibeKeyboard
 
-ESP32-S2F 8键机械键盘固件，带 ILI9488 3.5寸屏幕、WS2816B RGB背光灯、拨轮开关和 USB CDC 串口通信。
+English | [简体中文](README_zh.md)
 
-## 硬件
+> **A Claude Code Keyboard, built with Claude Code!**
 
-- **主控:** ESP32-S2F
-- **屏幕:** ILI9488 320x480 (横屏)，i8080 8-bit 并行接口
-- **按键:** 8个机械键 + 3路拨轮开关（左/右/按下）
-- **背光:** 8颗 WS2816B RGB LED，菊花链连接
-- **通信:** USB CDC 串口
+ESP32-S2F 8-key mechanical keyboard firmware with an ILI9488 3.5" display, WS2816B RGB backlight, rotary switch, and USB CDC serial communication.
 
-详细引脚定义见 [hardware.md](hardware.md)。
+See an early demo of the device in action: [@latyasobaka on X](https://x.com/latyasobaka/status/2030690581886689733).
 
-## 编译
+## Origin
 
-### 1. 安装 ESP-IDF v5.4
+This project started as a gift. My friends and I are all big fans of Claude Code, and I wanted to build something special for them — a little physical companion that makes vibe-coding with Claude Code even more fun. That's why a dedicated "gift build" flow exists (see the [Gift Build](#gift-build) section below) to customize the firmware for a specific recipient.
+
+## Contributing
+
+Contributions are very welcome! If you're into Claude Code and enjoy hacking on hardware, come build the Claude Code hardware peripheral ecosystem with us — new features, bug fixes, peripheral drivers, UI ideas, and completely new device designs are all encouraged. Open an issue to discuss larger changes, or send a pull request directly for focused improvements.
+
+## Companion Bridge
+
+This project relies on the [cc-remote-control-server](https://github.com/ly0/cc-remote-control-server) project to bridge Claude Code and the hardware device. If you prefer a different integration, you can also write your own `bridge_server.py` to customize how the host interacts with the device.
+
+## Hardware
+
+- **MCU:** ESP32-S2F
+- **Display:** ILI9488 320x480 (landscape), i8080 8-bit parallel interface
+- **Keys:** 8 mechanical keys + 3-way rotary switch (left/right/press)
+- **Backlight:** 8 WS2816B RGB LEDs, daisy-chained
+- **Comms:** USB CDC serial
+
+See [hardware.md](hardware.md) for detailed pin assignments.
+
+## Build
+
+### 1. Install ESP-IDF v5.4
 
 ```bash
 mkdir -p ~/esp && cd ~/esp
@@ -23,78 +41,96 @@ cd esp-idf
 ./install.sh esp32s2
 ```
 
-### 2. 激活 ESP-IDF 环境
+### 2. Activate the ESP-IDF environment
 
-每次打开新终端都需要执行：
+Run this in every new terminal:
 
 ```bash
 source ~/esp/esp-idf/export.sh
 ```
 
-### 3. 设置目标芯片
+### 3. Set the target chip
 
-首次编译前执行一次：
+Run this once before the first build:
 
 ```bash
 cd /path/to/vibekeyboard
 idf.py set-target esp32s2
 ```
 
-### 4. 编译
+### 4. Build
 
 ```bash
 idf.py build
 ```
 
-托管组件（ILI9488驱动、LVGL、TinyUSB、LED Strip）会在首次编译时自动下载到 `managed_components/` 目录。
+Managed components (ILI9488 driver, LVGL, TinyUSB, LED Strip) are downloaded to `managed_components/` automatically on the first build.
 
-### 5. 烧录
+### 5. Flash
+
+Flash the full image (bootloader + partition table + app) to the device:
 
 ```bash
 idf.py flash
 ```
 
-或指定串口：
+Or specify a serial port:
 
 ```bash
 idf.py -p /dev/ttyUSB0 flash
 ```
 
-### 6. 查看日志
+Once the bootloader and partition table are already on the device and you are only iterating on firmware, you can flash the application partition only — this is much faster because it skips the bootloader and partition-table writes and leaves other partitions (such as fonts) untouched:
+
+```bash
+idf.py app-flash
+```
+
+### 6. View logs
 
 ```bash
 idf.py monitor
 ```
 
-烧录并同时查看日志：
+Flash and monitor in one step:
 
 ```bash
 idf.py flash monitor
 ```
 
-## USB 串口协议
+## Gift Build
 
-设备通过 USB CDC 串口上报按键事件，格式为 JSON：
+To build a personalized firmware with the gift layer enabled (custom splash / recipient name), layer `sdkconfig.gift` on top of the defaults:
 
-**按键事件：**
+```bash
+idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.gift" build
+```
+
+`sdkconfig.gift` enables `CONFIG_GIFT_MODE` and sets `CONFIG_GIFT_RECIPIENT` to the recipient's name. Edit `sdkconfig.gift` to customize the message before building. After building, flash as usual with `idf.py flash` or `idf.py app-flash`.
+
+## USB Serial Protocol
+
+The device reports key events over USB CDC serial in JSON format:
+
+**Key events:**
 ```json
 {"type":"key","id":0,"state":"press"}
 {"type":"key","id":0,"state":"release"}
 ```
 
-**拨轮事件：**
+**Rotary events:**
 ```json
 {"type":"rotary","dir":"left"}
 {"type":"rotary","dir":"right"}
 {"type":"rotary","dir":"click"}
 ```
 
-**LED控制命令（PC -> 设备）：**
+**LED control command (PC -> device):**
 ```json
 {"cmd":"led","id":0,"r":255,"g":0,"b":0}
 ```
 
-## 项目结构
+## Project Layout
 
 ```
 vibekeyboard/
@@ -102,11 +138,11 @@ vibekeyboard/
 ├── sdkconfig.defaults
 ├── main/
 │   ├── CMakeLists.txt
-│   ├── idf_component.yml    # 托管组件依赖
-│   ├── main.c               # 入口
+│   ├── idf_component.yml    # Managed component dependencies
+│   ├── main.c               # Entry point
 │   ├── display.c/h          # ILI9488 + LVGL
-│   ├── keys.c/h             # 按键扫描
+│   ├── keys.c/h             # Key scanning
 │   ├── leds.c/h             # WS2816B LED
-│   └── usb_serial.c/h       # USB CDC 串口
-└── managed_components/       # 自动下载，不需要提交
+│   └── usb_serial.c/h       # USB CDC serial
+└── managed_components/       # Auto-downloaded, not committed
 ```

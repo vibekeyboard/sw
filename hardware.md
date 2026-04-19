@@ -1,57 +1,56 @@
-本项目为一个带 3.5 寸屏幕的带灯的硬件键盘项目，有 8 个机械键盘，一个3路拨轮开关，主控为 ESP32-S2F, 屏幕为 ILI9488 主控，320x480 分辨率, 横屏
+This project is a hardware keyboard with a 3.5" display and backlight. It has 8 mechanical keys and a 3-way rotary switch. The main controller is an ESP32-S2F and the display is driven by an ILI9488 at 320x480 resolution in landscape orientation.
 
-连接 PC 的方式为 USB，表现为一个串口设备，通过 ESP32-S2 自带的 USB device （好像是模拟的USB）
+It connects to a PC over USB and presents itself as a serial device via the USB device peripheral built into the ESP32-S2 (an emulated USB interface).
 
-## 主芯片
+## Main Chip
 
 ESP32-S2F
 
-## 屏幕
+## Display
 
-主控： ILI9488
+Controller: ILI9488
 
-分辨率:320*480
+Resolution: 320x480
 
-方向: 横屏 (480*320)
+Orientation: Landscape (480x320)
 
-### 关键 IO
+### Key IO
 
-注意 /CS 已经恒定拉低（永远有效），/RD 恒定拉高（永远无效）
+Note: /CS is tied low (always enabled) and /RD is tied high (always disabled).
 
-| 引脚                      | 对应主控 IO                                        |
-| ------------------------- | -------------------------------------------------- |
-| DB0                       | GPIO9                                              |
-| DB1                       | GPIO7                                              |
-| DB2                       | GPIO6                                              |
-| DB3                       | GPIO5                                              |
-| DB4                       | GPIO4                                              |
-| DB5                       | GPIO3                                              |
-| DB6                       | GPIO2                                              |
-| DB7                       | GPIO1                                              |
-| RST                       | GPIO18                                             |
-| RS                        | GPIO17                                             |
-| /WR                       | GPIO16                                             |
-| LEDK1/K2/K3 (LED负极性端) | GPIO14 (三个都通过通过 S8055 接到 GPIO14实现通断 ) |
+| Pin                           | MCU IO                                                       |
+| ----------------------------- | ------------------------------------------------------------ |
+| DB0                           | GPIO9                                                        |
+| DB1                           | GPIO7                                                        |
+| DB2                           | GPIO6                                                        |
+| DB3                           | GPIO5                                                        |
+| DB4                           | GPIO4                                                        |
+| DB5                           | GPIO3                                                        |
+| DB6                           | GPIO2                                                        |
+| DB7                           | GPIO1                                                        |
+| RST                           | GPIO18                                                       |
+| RS                            | GPIO17                                                       |
+| /WR                           | GPIO16                                                       |
+| LEDK1/K2/K3 (LED cathode end) | GPIO14 (all three are switched through an S8055 driven by GPIO14) |
 
-##拨轮开关
+## Rotary Switch
 
-低电平有效
+Active low.
 
-### 关键 IO
+### Key IO
 
-| 引脚  | 对应主控 IO |
-| ----- | ----------- |
-| LEFT  | GPIO34      |
-| RIGHT | GPIO39      |
-| CLICK | GPIO33      |
+| Pin   | MCU IO |
+| ----- | ------ |
+| LEFT  | GPIO34 |
+| RIGHT | GPIO39 |
+| CLICK | GPIO33 |
 
-## 键盘及键盘灯
+## Keys and Key Backlight
 
-对应的位置、灯（WS2816B) 的引脚信息、键盘 KEY 的引脚信息，按键按下为接通。
+Layout, WS2816B LED pin routing, and key pin assignments. Pressing a key closes the circuit to GND.
 
-最初的 WS2816 DIN 由 GPIO36 输出
+The first WS2816 DIN is driven by GPIO36.
 
-| (1,1)<br />WS2816 - DIN: GPIO36, DOUT: (1,2) DIN<br />KEY: GPIO8, GND | (1,2)<br />WS2816 - DIN: (1,1) DOUT; DOUT: (1,3) DIN<br />KEY: GPIO10, GND | 1,3<br />WS2816 - DIN: (1,2) - DOUT; DOUT: (1,4) DIN<br />KEY: GPIO11, GND | 1,4<br />WS2816 - DIN: (1,3) - DOUT; DOUT: (2,1) DIN<br />KEY: GPIO12, GND |
+| (1,1)<br />WS2816 - DIN: GPIO36, DOUT: (1,2) DIN<br />KEY: GPIO8, GND | (1,2)<br />WS2816 - DIN: (1,1) DOUT; DOUT: (1,3) DIN<br />KEY: GPIO10, GND | (1,3)<br />WS2816 - DIN: (1,2) DOUT; DOUT: (1,4) DIN<br />KEY: GPIO11, GND | (1,4)<br />WS2816 - DIN: (1,3) DOUT; DOUT: (2,1) DIN<br />KEY: GPIO12, GND |
 | ------------------------------------------------------------ | ------------------------------------------------------------ | ------------------------------------------------------------ | ------------------------------------------------------------ |
-| (2,1)<br />WS2816 - DIN: (1,4) - DOUT; DOUT: (2,2) DOUT<br />KEY: GPIO37, GND | (2,2)<br />WS2816 - DIN: (2,1) - DOUT; DOUT: (2,3) DOUT<br />KEY: GPIO38, GND | (2,3)<br />WS2816 - DIN: (2,2) - DOUT; DOUT: (2,4) DOUT<br />KEY: GPIO35, GND | (2,4)<br />WS2816 - DIN: (2,3) - DOUT, DOUT: NC<br />KEY: GPIO13, GND |
-
+| (2,1)<br />WS2816 - DIN: (1,4) DOUT; DOUT: (2,2) DIN<br />KEY: GPIO37, GND | (2,2)<br />WS2816 - DIN: (2,1) DOUT; DOUT: (2,3) DIN<br />KEY: GPIO38, GND | (2,3)<br />WS2816 - DIN: (2,2) DOUT; DOUT: (2,4) DIN<br />KEY: GPIO35, GND | (2,4)<br />WS2816 - DIN: (2,3) DOUT; DOUT: NC<br />KEY: GPIO13, GND |
