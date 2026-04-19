@@ -43,3 +43,9 @@ void leds_ask_show(int opt_count, const bool *selected, int cursor);
  * Takes effect immediately (unless in ask mode).
  */
 void leds_set_mode_color(uint8_t r, uint8_t g, uint8_t b);
+
+/**
+ * Set the base color for any LED by index.
+ * Takes effect immediately (unless in ask mode).
+ */
+void leds_set_base_color(uint8_t led_id, uint8_t r, uint8_t g, uint8_t b);

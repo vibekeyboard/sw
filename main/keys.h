@@ -13,6 +13,7 @@
 typedef enum {
     KEY_EVENT_PRESS,
     KEY_EVENT_RELEASE,
+    KEY_EVENT_LONG_PRESS,
 } key_event_type_t;
 
 typedef struct {

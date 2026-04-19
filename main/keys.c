@@ -31,6 +31,10 @@ static const gpio_num_t rotary_gpios[] = {
 
 #define DEBOUNCE_MS       25
 #define POLL_INTERVAL_MS  10
+#define LONG_PRESS_MS     800
+
+static uint16_t s_rotary_click_hold_ms = 0;
+static bool     s_rotary_click_long_fired = false;
 
 #define MAX_CALLBACKS 4
 static key_event_cb_t s_callbacks[MAX_CALLBACKS];
@@ -96,6 +100,16 @@ static void keys_scan_task(void *arg)
                         }
                     }
 
+                    /* ROTARY_CLICK release: swallow if long press was fired */
+                    if (i == ROTARY_CLICK && !raw) {
+                        if (s_rotary_click_long_fired) {
+                            s_rotary_click_long_fired = false;
+                            s_rotary_click_hold_ms = 0;
+                            continue;   /* swallow release */
+                        }
+                        s_rotary_click_hold_ms = 0;
+                    }
+
                     key_event_t event = {
                         .id = i,
                         .type = raw ? KEY_EVENT_PRESS : KEY_EVENT_RELEASE,
@@ -104,6 +118,20 @@ static void keys_scan_task(void *arg)
                 }
             } else {
                 s_debounce_cnt[i] = 0;
+            }
+        }
+
+        /* ROTARY_CLICK long press detection */
+        if (s_stable_state[ROTARY_CLICK] && !s_rotary_click_long_fired) {
+            s_rotary_click_hold_ms += POLL_INTERVAL_MS;
+            if (s_rotary_click_hold_ms >= LONG_PRESS_MS) {
+                ESP_LOGI(TAG, "Rotary click long press");
+                s_rotary_click_long_fired = true;
+                key_event_t event = {
+                    .id = ROTARY_CLICK,
+                    .type = KEY_EVENT_LONG_PRESS,
+                };
+                notify_callbacks(&event);
             }
         }
 

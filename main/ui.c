@@ -18,6 +18,7 @@ LV_FONT_DECLARE(font_extra_14);
 
 /* Chinese fonts loaded from flash partition */
 #include "font_loader.h"
+#include "gift.h"
 
 /* Runtime-writable copies with fallback chain */
 static lv_font_t s_font_12;
@@ -119,6 +120,15 @@ static char s_perm_args[120];
 static int  s_perm_cursor = 0;  /* 0=Allow, 1=Deny */
 static lv_obj_t *s_perm_opt_labels[2];
 
+/* ── Settings state ── */
+static bool      s_settings_active = false;
+static lv_obj_t *s_settings_panel = NULL;
+static int       s_language = 0;            /* 0=English, 1=Simplified Chinese (saved value) */
+static bool      s_lang_editing = false;    /* inline edit mode */
+static int       s_lang_preview = 0;        /* preview value while editing */
+static lv_obj_t *s_lang_badge = NULL;       /* badge container */
+static lv_obj_t *s_lang_label = NULL;       /* label inside badge */
+
 /* Ask-mode indicator styles */
 static lv_style_t s_style_cb;
 static lv_style_t s_style_cb_chk;
@@ -128,12 +138,17 @@ static lv_style_t s_style_radio_chk;
 /* Forward declarations */
 static void ui_ask_refresh_highlight(void);
 static void ui_ask_submit(void);
+static void ui_dismiss_ask_remote(void);
+static void ui_dismiss_perm_remote(void);
 static void ui_ask_handle_input(const key_event_t *event);
 static void ui_ask_rebuild_panel(void);
 static void ui_perm_handle_input(const key_event_t *event);
 static void ui_rebuild_content(void);
 static void ui_update_subtitle(void);
 static void ui_update_mode_display(void);
+static void ui_settings_show(void);
+static void ui_settings_hide(void);
+static void ui_settings_handle_input(const key_event_t *event);
 
 /* ── Helpers ── */
 
@@ -536,6 +551,17 @@ esp_err_t ui_init(void)
     lv_obj_set_style_text_font(wsub, &s_font_12, 0);
     lv_obj_set_style_text_color(wsub, hex_to_color(COLOR_BG), 0);
 
+    gift_info_t gift_info;
+    gift_init(&gift_info);
+    if (gift_info.enabled) {
+        lv_obj_t *gift_label = lv_label_create(s_welcome);
+        char gift_text[64];
+        snprintf(gift_text, sizeof(gift_text), "Special gift for %s", gift_info.name);
+        lv_label_set_text(gift_label, gift_text);
+        lv_obj_set_style_text_font(gift_label, &s_font_12, 0);
+        lv_obj_set_style_text_color(gift_label, hex_to_color(COLOR_DIM), 0);
+    }
+
     /* Ask mode indicator styles */
     lv_style_init(&s_style_cb);
     lv_style_set_border_color(&s_style_cb, hex_to_color(COLOR_DIM));
@@ -662,6 +688,10 @@ void ui_add_message(const char *sid, const char *text,
 
     if (idx == s_current_session_idx) {
         if (lvgl_port_lock(1000)) {
+            /* Auto-dismiss interactive panels if answered remotely */
+            ui_dismiss_ask_remote();
+            ui_dismiss_perm_remote();
+
             ui_dismiss_welcome();
             ui_limit_content_children(1);
             ui_create_msg_label(text, color_hex, bg_color_hex);
@@ -700,6 +730,10 @@ void ui_add_tool_activity(const char *sid, const char *toolname, const char *arg
 
     if (idx == s_current_session_idx) {
         if (lvgl_port_lock(1000)) {
+            /* Auto-dismiss interactive panels if answered remotely */
+            ui_dismiss_ask_remote();
+            ui_dismiss_perm_remote();
+
             ui_dismiss_welcome();
             ui_limit_content_children(1 + result_count);
 
@@ -794,6 +828,25 @@ void ui_on_key_event(const key_event_t *event)
         return;
     }
 
+    /* Settings toggle via long press on rotary click */
+    if (event->id == ROTARY_CLICK && event->type == KEY_EVENT_LONG_PRESS) {
+        if (lvgl_port_lock(0)) {
+            if (s_settings_active) {
+                ui_settings_hide();
+            } else {
+                ui_settings_show();
+            }
+            lvgl_port_unlock();
+        }
+        return;
+    }
+
+    /* Settings mode intercept */
+    if (s_settings_active) {
+        ui_settings_handle_input(event);
+        return;
+    }
+
     if (event->type != KEY_EVENT_PRESS) return;
 
     switch (event->id) {
@@ -845,6 +898,251 @@ void ui_on_key_event(const key_event_t *event)
         lv_label_set_text(s_key_toast, buf);
         s_toast_timer = lv_timer_create(toast_timer_cb, 1000, NULL);
         lv_timer_set_repeat_count(s_toast_timer, 1);
+        lvgl_port_unlock();
+    }
+}
+
+/* ══════════════════════════════════════════════════════════════ */
+/* ── Settings UI                                               */
+/* ══════════════════════════════════════════════════════════════ */
+
+LV_IMAGE_DECLARE(img_github);
+LV_IMAGE_DECLARE(img_x);
+
+#define SETTINGS_LANG_COUNT 2
+static const char *s_lang_names[SETTINGS_LANG_COUNT] = { "English", "\xe7\xae\x80\xe4\xbd\x93\xe4\xb8\xad\xe6\x96\x87" };
+
+static void ui_settings_refresh(void)
+{
+    if (!s_lang_badge || !s_lang_label) return;
+
+    if (s_lang_editing) {
+        /* Editing: brand-color badge with arrow hints */
+        lv_obj_set_style_bg_color(s_lang_badge, hex_to_color(COLOR_BRAND), 0);
+        char buf[64];
+        snprintf(buf, sizeof(buf), LV_SYMBOL_LEFT " %s " LV_SYMBOL_RIGHT, s_lang_names[s_lang_preview]);
+        lv_label_set_text(s_lang_label, buf);
+        lv_obj_set_style_text_color(s_lang_label, hex_to_color(COLOR_TEXT), 0);
+    } else {
+        /* Normal: dim badge */
+        lv_obj_set_style_bg_color(s_lang_badge, hex_to_color(COLOR_SEPARATOR), 0);
+        lv_label_set_text(s_lang_label, s_lang_names[s_language]);
+        lv_obj_set_style_text_color(s_lang_label, hex_to_color(COLOR_TEXT), 0);
+    }
+}
+
+static void ui_settings_show(void)
+{
+    if (!s_content) return;
+    s_settings_active = true;
+    s_lang_editing = false;
+
+    lv_obj_clean(s_content);
+    s_welcome = NULL;
+
+    /* Reset flex align for top-down layout */
+    lv_obj_set_flex_align(s_content,
+        LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+
+    /* ── Title ── */
+    lv_obj_t *title = lv_label_create(s_content);
+    lv_label_set_text(title, LV_SYMBOL_SETTINGS " Settings");
+    lv_obj_set_style_text_color(title, hex_to_color(COLOR_BRAND), 0);
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_pad_bottom(title, 6, 0);
+
+    /* ── Language row: left label + right badge ── */
+    lv_obj_t *lang_row = lv_obj_create(s_content);
+    lv_obj_set_width(lang_row, LV_PCT(100));
+    lv_obj_set_height(lang_row, LV_SIZE_CONTENT);
+    lv_obj_set_layout(lang_row, LV_LAYOUT_FLEX);
+    lv_obj_set_flex_flow(lang_row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(lang_row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_bg_opa(lang_row, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(lang_row, 0, 0);
+    lv_obj_set_style_pad_ver(lang_row, 4, 0);
+    lv_obj_set_style_pad_hor(lang_row, 4, 0);
+    lv_obj_clear_flag(lang_row, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *lang_lbl = lv_label_create(lang_row);
+    lv_label_set_text(lang_lbl, "Language");
+    lv_obj_set_style_text_color(lang_lbl, hex_to_color(COLOR_DIM), 0);
+    lv_obj_set_style_text_font(lang_lbl, &s_font_14, 0);
+
+    /* Badge (rounded rect with label inside) */
+    s_lang_badge = lv_obj_create(lang_row);
+    lv_obj_set_height(s_lang_badge, LV_SIZE_CONTENT);
+    lv_obj_set_width(s_lang_badge, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_opa(s_lang_badge, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(s_lang_badge, hex_to_color(COLOR_SEPARATOR), 0);
+    lv_obj_set_style_radius(s_lang_badge, 6, 0);
+    lv_obj_set_style_border_width(s_lang_badge, 0, 0);
+    lv_obj_set_style_pad_ver(s_lang_badge, 3, 0);
+    lv_obj_set_style_pad_hor(s_lang_badge, 10, 0);
+    lv_obj_clear_flag(s_lang_badge, LV_OBJ_FLAG_SCROLLABLE);
+
+    s_lang_label = lv_label_create(s_lang_badge);
+    lv_obj_set_style_text_color(s_lang_label, hex_to_color(COLOR_TEXT), 0);
+    lv_obj_set_style_text_font(s_lang_label, &s_font_14, 0);
+
+    /* ── Separator ── */
+    lv_obj_t *sep = lv_obj_create(s_content);
+    lv_obj_set_size(sep, LV_PCT(100), 1);
+    lv_obj_set_style_bg_color(sep, hex_to_color(COLOR_SEPARATOR), 0);
+    lv_obj_set_style_bg_opa(sep, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(sep, 0, 0);
+    lv_obj_set_style_pad_all(sep, 0, 0);
+    lv_obj_set_style_margin_top(sep, 4, 0);
+    lv_obj_set_style_margin_bottom(sep, 4, 0);
+
+    /* ── About section ── */
+    lv_obj_t *about_hdr = lv_label_create(s_content);
+    lv_label_set_text(about_hdr, "About");
+    lv_obj_set_style_text_color(about_hdr, hex_to_color(COLOR_DIM), 0);
+    lv_obj_set_style_text_font(about_hdr, &s_font_12, 0);
+
+    lv_obj_t *author = lv_label_create(s_content);
+    lv_label_set_text(author, "  Author: latyas");
+    lv_obj_set_style_text_color(author, hex_to_color(COLOR_TEXT), 0);
+    lv_obj_set_style_text_font(author, &s_font_14, 0);
+
+    /* GitHub row */
+    lv_obj_t *gh_row = lv_obj_create(s_content);
+    lv_obj_set_width(gh_row, LV_PCT(100));
+    lv_obj_set_height(gh_row, LV_SIZE_CONTENT);
+    lv_obj_set_layout(gh_row, LV_LAYOUT_FLEX);
+    lv_obj_set_flex_flow(gh_row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(gh_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_bg_opa(gh_row, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(gh_row, 0, 0);
+    lv_obj_set_style_pad_all(gh_row, 2, 0);
+    lv_obj_set_style_pad_left(gh_row, 8, 0);
+    lv_obj_set_style_pad_gap(gh_row, 6, 0);
+    lv_obj_clear_flag(gh_row, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *gh_img = lv_image_create(gh_row);
+    lv_image_set_src(gh_img, &img_github);
+
+    lv_obj_t *gh_lbl = lv_label_create(gh_row);
+    lv_label_set_text(gh_lbl, "github.com/ly0");
+    lv_obj_set_style_text_color(gh_lbl, hex_to_color(COLOR_TEXT), 0);
+    lv_obj_set_style_text_font(gh_lbl, &s_font_12, 0);
+
+    /* X row */
+    lv_obj_t *x_row = lv_obj_create(s_content);
+    lv_obj_set_width(x_row, LV_PCT(100));
+    lv_obj_set_height(x_row, LV_SIZE_CONTENT);
+    lv_obj_set_layout(x_row, LV_LAYOUT_FLEX);
+    lv_obj_set_flex_flow(x_row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(x_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_bg_opa(x_row, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(x_row, 0, 0);
+    lv_obj_set_style_pad_all(x_row, 2, 0);
+    lv_obj_set_style_pad_left(x_row, 8, 0);
+    lv_obj_set_style_pad_gap(x_row, 6, 0);
+    lv_obj_clear_flag(x_row, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *x_img = lv_image_create(x_row);
+    lv_image_set_src(x_img, &img_x);
+
+    lv_obj_t *x_lbl = lv_label_create(x_row);
+    lv_label_set_text(x_lbl, "@latyasobaka");
+    lv_obj_set_style_text_color(x_lbl, hex_to_color(COLOR_TEXT), 0);
+    lv_obj_set_style_text_font(x_lbl, &s_font_12, 0);
+
+    /* ── Footer hint ── */
+    lv_obj_t *hint = lv_label_create(s_content);
+    lv_label_set_text(hint, "(Key0 to go back)");
+    lv_obj_set_style_text_color(hint, hex_to_color(COLOR_DIM), 0);
+    lv_obj_set_style_text_font(hint, &s_font_12, 0);
+    lv_obj_set_style_pad_top(hint, 8, 0);
+
+    ui_settings_refresh();
+
+    /* Key 0 LED → red to indicate "back" */
+    leds_set_base_color(0, 255, 0, 0);
+}
+
+static void ui_settings_hide(void)
+{
+    s_settings_active = false;
+    s_settings_panel = NULL;
+    s_lang_editing = false;
+    s_lang_badge = NULL;
+    s_lang_label = NULL;
+
+    /* Restore mode key LED color */
+    ui_update_mode_display();
+
+    if (!s_content) return;
+    lv_obj_clean(s_content);
+    s_welcome = NULL;
+
+    /* Restore content flex alignment */
+    if (s_current_session_idx >= 0 && s_sessions[s_current_session_idx].msg_count > 0) {
+        lv_obj_set_flex_align(s_content,
+            LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    }
+
+    ui_rebuild_content();
+}
+
+static void ui_settings_handle_input(const key_event_t *event)
+{
+    if (event->type != KEY_EVENT_PRESS) return;
+
+    bool need_refresh = false;
+
+    if (!s_lang_editing) {
+        /* ── Main settings view ── */
+        switch (event->id) {
+        case 0:  /* KEY0 = Back */
+            ui_settings_hide();
+            return;
+        case ROTARY_CLICK:
+        case 4:  /* KEY4 = Enter */
+            s_lang_editing = true;
+            s_lang_preview = s_language;
+            need_refresh = true;
+            break;
+        default:
+            break;
+        }
+    } else {
+        /* ── Language inline editing ── */
+        switch (event->id) {
+        case 0:  /* KEY0 = Cancel editing */
+            s_lang_editing = false;
+            need_refresh = true;
+            break;
+
+        case ROTARY_LEFT:
+        case 7:  /* KEY7 = Left */
+            s_lang_preview = (s_lang_preview + SETTINGS_LANG_COUNT - 1) % SETTINGS_LANG_COUNT;
+            need_refresh = true;
+            break;
+
+        case ROTARY_RIGHT:
+        case 5:  /* KEY5 = Right */
+            s_lang_preview = (s_lang_preview + 1) % SETTINGS_LANG_COUNT;
+            need_refresh = true;
+            break;
+
+        case ROTARY_CLICK:
+        case 4:  /* KEY4 = Enter → confirm */
+            s_language = s_lang_preview;
+            s_lang_editing = false;
+            need_refresh = true;
+            ESP_LOGI(TAG, "Language set to: %s", s_lang_names[s_language]);
+            break;
+
+        default:
+            break;
+        }
+    }
+
+    if (need_refresh && lvgl_port_lock(0)) {
+        ui_settings_refresh();
         lvgl_port_unlock();
     }
 }
@@ -1027,6 +1325,39 @@ static void ui_ask_rebuild_panel(void)
 
     /* Apply highlight */
     ui_ask_refresh_highlight();
+}
+
+/* Dismiss ask panel when the question was answered remotely (PC-side).
+ * Caller must already hold LVGL lock. Does NOT send answer to bridge. */
+static void ui_dismiss_ask_remote(void)
+{
+    if (!s_ask_active) return;
+    s_ask_active = false;
+
+    if (s_ask_panel) {
+        lv_obj_delete(s_ask_panel);
+        s_ask_panel = NULL;
+    }
+
+    /* Brief indicator in content */
+    lv_obj_t *label = lv_label_create(s_content);
+    lv_label_set_text(label, "Q: Answered remotely");
+    lv_obj_set_width(label, LV_PCT(100));
+    lv_obj_set_style_text_color(label, hex_to_color(COLOR_DIM), 0);
+    lv_obj_set_style_text_font(label, &s_font_12, 0);
+
+    if (s_current_session_idx >= 0) {
+        session_store_msg(&s_sessions[s_current_session_idx], MSG_TEXT,
+                          "Q: Answered remotely", COLOR_DIM, 0);
+    }
+
+    ui_ask_cleanup();
+
+    leds_set_ask_mode(false);
+    leds_clear();
+    leds_refresh();
+
+    ESP_LOGI(TAG, "Ask dismissed (remote)");
 }
 
 static void ui_ask_submit(void)
@@ -1456,6 +1787,39 @@ static void ui_perm_rebuild_panel(void)
     lv_obj_set_style_text_font(hint, &s_font_12, 0);
 
     ui_perm_refresh_highlight();
+}
+
+/* Dismiss perm panel when the permission was handled remotely (PC-side).
+ * Caller must already hold LVGL lock. Does NOT send answer to bridge. */
+static void ui_dismiss_perm_remote(void)
+{
+    if (!s_perm_active) return;
+    s_perm_active = false;
+
+    if (s_perm_panel) {
+        lv_obj_delete(s_perm_panel);
+        s_perm_panel = NULL;
+    }
+
+    char msg_buf[80];
+    snprintf(msg_buf, sizeof(msg_buf), "%s: Handled remotely", s_perm_tool);
+
+    lv_obj_t *label = lv_label_create(s_content);
+    lv_label_set_text(label, msg_buf);
+    lv_obj_set_width(label, LV_PCT(100));
+    lv_obj_set_style_text_color(label, hex_to_color(COLOR_DIM), 0);
+    lv_obj_set_style_text_font(label, &s_font_12, 0);
+
+    if (s_current_session_idx >= 0) {
+        session_store_msg(&s_sessions[s_current_session_idx], MSG_TEXT,
+                          msg_buf, COLOR_DIM, 0);
+    }
+
+    leds_set_ask_mode(false);
+    leds_clear();
+    leds_refresh();
+
+    ESP_LOGI(TAG, "Perm dismissed (remote): %s", s_perm_tool);
 }
 
 static void ui_perm_submit(bool approved)

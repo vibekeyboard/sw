@@ -119,6 +119,18 @@ void leds_set_mode_color(uint8_t r, uint8_t g, uint8_t b)
     }
 }
 
+void leds_set_base_color(uint8_t led_id, uint8_t r, uint8_t g, uint8_t b)
+{
+    if (!s_strip || led_id >= LED_COUNT) return;
+    s_base_colors[led_id][0] = r;
+    s_base_colors[led_id][1] = g;
+    s_base_colors[led_id][2] = b;
+    if (!s_ask_mode) {
+        led_strip_set_pixel(s_strip, led_id, r, g, b);
+        led_strip_refresh(s_strip);
+    }
+}
+
 void leds_ask_show(int opt_count, const bool *selected, int cursor)
 {
     for (int i = 0; i < LED_COUNT; i++) {

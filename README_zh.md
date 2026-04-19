@@ -8,6 +8,13 @@ ESP32-S2F 8 键机械键盘固件，带 ILI9488 3.5 寸屏幕、WS2816B RGB 背�
 
 完整的项目构建笔记见：[知乎专栏文章](https://zhuanlan.zhihu.com/p/2015244868490900434)。
 
+## 效果图
+
+| | |
+| --- | --- |
+| ![开机欢迎页](assets/figure1.jpeg) | ![AskUserQuestion 选项](assets/figure2.jpeg) |
+| ![多问题 Ask](assets/figure3.jpeg) | ![Permission 请求](assets/figure4.jpeg) |
+
 ## 项目缘起
 
 这个项目最初是一份礼物。我和几个朋友都是 Claude Code 的忠实粉丝，当时想给他们做点特别的小东西——一个让 Claude Code vibe-coding 过程更有趣的实体伙伴。所以项目里专门保留了一套"礼物构建"流程（参见下方的 [礼物构建](#礼物构建) 章节），可以把固件定制给特定的朋友。

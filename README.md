@@ -8,6 +8,13 @@ ESP32-S2F 8-key mechanical keyboard firmware with an ILI9488 3.5" display, WS281
 
 See an early demo of the device in action: [@latyasobaka on X](https://x.com/latyasobaka/status/2030690581886689733).
 
+## Gallery
+
+| | |
+| --- | --- |
+| ![Ready to vibe](assets/figure1.jpeg) | ![AskUserQuestion](assets/figure2.jpeg) |
+| ![Multi-question ask](assets/figure3.jpeg) | ![Permission prompt](assets/figure4.jpeg) |
+
 ## Origin
 
 This project started as a gift. My friends and I are all big fans of Claude Code, and I wanted to build something special for them — a little physical companion that makes vibe-coding with Claude Code even more fun. That's why a dedicated "gift build" flow exists (see the [Gift Build](#gift-build) section below) to customize the firmware for a specific recipient.
